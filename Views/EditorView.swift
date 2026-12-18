@@ -152,7 +152,11 @@ class EditorView: NSTextView {
         // when the user is typing forward.
         let cur = string as NSString
         let saved = doc.savedContent as NSString
-        let isClean = cur.length == saved.length && string == doc.savedContent
+        // NSString's own comparison, not Swift's `==`: between an NSString and
+        // a native String that goes through the Unicode-aware slow path, about
+        // 6x slower (a 50 MB file cost ~1.9 s per keystroke that kept the
+        // length unchanged, e.g. deleting a character just typed).
+        let isClean = cur.length == saved.length && cur.isEqual(to: doc.savedContent)
         let shouldBeDirty = !isClean
 
         if doc.isDirty != shouldBeDirty {

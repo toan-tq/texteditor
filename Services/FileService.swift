@@ -162,7 +162,7 @@ class FileService {
     static let binaryExtensions: Set<String> = [
         // Images
         ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".tiff", ".tif",
-        ".webp", ".svg", ".psd", ".raw", ".cr2", ".nef", ".heic", ".avif",
+        ".webp", ".psd", ".raw", ".cr2", ".nef", ".heic", ".avif",
         // Audio
         ".mp3", ".wav", ".flac", ".aac", ".ogg", ".wma", ".m4a", ".opus", ".aiff",
         // Video
@@ -296,6 +296,11 @@ class FileService {
     )
 
     // MARK: - File Writing
+
+    /// Whether `content` survives being written in `encoding` without loss.
+    func canEncode(_ content: String, as encoding: TextEncoding) -> Bool {
+        content.data(using: encoding.stringEncoding) != nil
+    }
 
     /// Save a string to the given URL, converting LF back to the requested
     /// line ending and re-encoding to the file's original encoding so it

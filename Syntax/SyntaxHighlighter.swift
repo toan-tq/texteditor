@@ -85,6 +85,9 @@ class SyntaxHighlighter: NSObject, NSTextStorageDelegate {
     func highlightAll(in textStorage: NSTextStorage) {
         let fullRange = NSRange(location: 0, length: textStorage.length)
         highlightRange(fullRange, in: textStorage)
+        // The pass above covers the whole document, so a deferred pass queued
+        // by the edit that put this text there would only repeat it.
+        pendingDirtyRange = nil
     }
 
     // MARK: - Core Dispatch
@@ -115,9 +118,21 @@ class SyntaxHighlighter: NSObject, NSTextStorageDelegate {
         textStorage.beginEditing()
 
         // Reset the range to the default mono font + default foreground.
-        textStorage.removeAttribute(.foregroundColor, range: effective)
-        textStorage.removeAttribute(.font, range: effective)
-        textStorage.addAttribute(.font, value: AppTheme.monoFont(size: AppTheme.fontSize), range: effective)
+        //
+        // One `setAttributes` collapses the range into a single attribute run.
+        // Removing and re-adding attributes one at a time walks and splits
+        // every run already in the range, so re-highlighting an already
+        // coloured document went quadratic (5 MB C file: ~30 s on open). It
+        // also drops stale attributes the old reset never touched, such as the
+        // Markdown strikethrough/underline left behind after editing the marker.
+        // The paragraph style carries the tab stops, so it must survive.
+        var base: [NSAttributedString.Key: Any] = [
+            .font: AppTheme.monoFont(size: AppTheme.fontSize)
+        ]
+        if let style = textStorage.attribute(.paragraphStyle, at: effective.location, effectiveRange: nil) {
+            base[.paragraphStyle] = style
+        }
+        textStorage.setAttributes(base, range: effective)
 
         if lang == .markdown {
             MarkdownHighlighter.highlightRange(effective, in: textStorage, document: doc)

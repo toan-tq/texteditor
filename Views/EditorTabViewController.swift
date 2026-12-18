@@ -469,6 +469,9 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                     editorView.textColor = NSColor.black
                     editorView.setSelectedRange(NSRange(location: 0, length: 0))
                     editorView.scrollToBeginningOfDocument(nil)
+                    // Assigning `string` registers no undo step, so any older
+                    // steps would replay offsets from the previous text.
+                    doc.undoManager.removeAllActions()
 
                     if let ts = editorView.textStorage {
                         syntaxHighlighter.highlightAll(in: ts)
@@ -516,6 +519,24 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         guard confirmOverwriteIfChangedOnDisk(doc, at: url) else { return false }
 
         let content = tabs[index].editorView.string
+
+        // The text has characters the file's encoding can't hold (typing
+        // Vietnamese into an ISO-8859-1 file, say). The error used to point at
+        // Save As, which goes through this same path with the same encoding, so
+        // there was no way to save at all. Offer UTF-8 right here instead.
+        if !FileService.shared.canEncode(content, as: doc.encoding) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Can’t save as \(doc.encoding.displayName)"
+            alert.informativeText = "The text contains characters that \(doc.encoding.displayName) can’t represent. "
+                + "Save it as UTF-8 instead?"
+            alert.addButton(withTitle: "Save as UTF-8")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+            doc.encoding = .utf8
+            doc.hasBOM = false
+        }
+
         do {
             doc.diskState = try FileService.shared.saveFile(
                 content: content, to: url,
@@ -779,7 +800,9 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                 editor.string = result.content
                 editor.applyEditorFont(AppTheme.monoFont)
                 editor.textColor = NSColor.black
-                editor.undoManager?.removeAllActions()
+                // The tab's own manager: a background tab is not in the window,
+                // so `editor.undoManager` would be nil and keep stale steps.
+                doc.undoManager.removeAllActions()
 
                 if let ts = editor.textStorage {
                     self.tabs[index].syntaxHighlighter.highlightAll(in: ts)
@@ -1032,9 +1055,17 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
-            if !FileService.isBinaryFile(url) {
-                openOrFocusTab(url: url)
+            if FileService.isBinaryFile(url) {
+                // The user picked this file on purpose; ignoring it silently
+                // looked like the Open command was broken.
+                let alert = NSAlert()
+                alert.messageText = "“\(url.lastPathComponent)” looks like a binary file"
+                alert.informativeText = "Opening it as text may show garbage. Open it anyway?"
+                alert.addButton(withTitle: "Open Anyway")
+                alert.addButton(withTitle: "Cancel")
+                guard alert.runModal() == .alertFirstButtonReturn else { continue }
             }
+            openOrFocusTab(url: url)
         }
     }
 
@@ -1394,39 +1425,53 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             || options.useRegex != lastFindOptions.useRegex
             || findMatches.isEmpty
         if needsRerun {
-            // After the first find, jump to the nearest match — deferred until
-            // the scan finishes so "nearest" is measured against the whole
-            // document, not just the part scanned so far.
+            // Deferred until the scan finishes, so "the match after the caret"
+            // is measured against the whole document, not the part scanned
+            // so far.
             runFind(needle: needle, options: options) { [weak self] in
-                guard let self = self, !self.findMatches.isEmpty else { return }
-                self.jumpToNearestMatch()
-                self.goToMatch()
+                self?.stepFromCaret(forward: forward, wrap: options.wrapAround)
             }
             return
         }
 
-        if forward {
-            findMatchIndex += 1
-            if findMatchIndex >= findMatches.count {
-                if options.wrapAround {
-                    findMatchIndex = 0
-                } else {
-                    findMatchIndex = findMatches.count - 1
-                    NSSound.beep()
-                }
-            }
-        } else {
-            findMatchIndex -= 1
-            if findMatchIndex < 0 {
-                if options.wrapAround {
-                    findMatchIndex = findMatches.count - 1
-                } else {
-                    findMatchIndex = 0
-                    NSSound.beep()
-                }
-            }
+        stepFromCaret(forward: forward, wrap: options.wrapAround)
+    }
+
+    /// Moves to the match after (or before) the current selection. Always
+    /// measured from where the caret is *now*, never from a stored index:
+    /// clicking elsewhere, typing, or an edit that rebuilt the match list must
+    /// not make Find Next resume from a stale position.
+    ///
+    /// `includingSelection` makes a match that starts exactly at the selection
+    /// eligible (used to land on a match before Replace acts on it).
+    private func stepFromCaret(forward: Bool, wrap: Bool, includingSelection: Bool = false) {
+        guard let editor = activeEditor, !findMatches.isEmpty else { return }
+        let sel = editor.selectedRange()
+
+        // `findMatches` is in document order, so a binary search finds the
+        // first match whose location is at or past `pivot`.
+        let pivot = forward && !includingSelection ? NSMaxRange(sel) : sel.location
+        var lo = 0, hi = findMatches.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if findMatches[mid].location < pivot { lo = mid + 1 } else { hi = mid }
         }
 
+        var target: Int? = forward ? (lo < findMatches.count ? lo : nil)
+                                   : (lo > 0 ? lo - 1 : nil)
+        if target == nil {
+            // While the scan is still running the list stops at the scan
+            // cursor, so "nothing after the caret" would be a false answer and
+            // wrapping would jump to the top of the document.
+            if findScanActive && (forward || sel.location > findScanCursor) { return }
+            if wrap {
+                target = forward ? 0 : findMatches.count - 1
+            } else {
+                NSSound.beep()
+                return
+            }
+        }
+        findMatchIndex = target!
         goToMatch()
     }
 
@@ -1611,42 +1656,55 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     // MARK: - Replace
 
     private func doReplace(needle: String, replacement: String, options: FindOptions) {
-        guard let editor = activeEditor,
-              findMatches.indices.contains(findMatchIndex) else {
+        guard let editor = activeEditor else { return }
+
+        // Replace acts only on a match that is selected right now. If the list
+        // is stale, or the caret is elsewhere, the first press just selects the
+        // next match — it must never rewrite a match the user is not looking at.
+        let stale = needle != lastFindNeedle
+            || options.matchCase != lastFindOptions.matchCase
+            || options.wholeWord != lastFindOptions.wholeWord
+            || options.useRegex != lastFindOptions.useRegex
+            || findMatches.isEmpty
+        if stale {
             runFind(needle: needle, options: options) { [weak self] in
-                guard let self = self, !self.findMatches.isEmpty else { return }
-                self.jumpToNearestMatch()
-                self.goToMatch()
+                self?.stepFromCaret(forward: true, wrap: true, includingSelection: true)
             }
             return
         }
 
-        let match = findMatches[findMatchIndex]
+        let sel = editor.selectedRange()
+        guard let match = findMatches.first(where: { $0.location == sel.location && $0.length == sel.length }) else {
+            stepFromCaret(forward: true, wrap: true, includingSelection: true)
+            return
+        }
+
         let range = NSRange(location: match.location, length: match.length)
-        let textLength = (editor.string as NSString).length
-        guard NSMaxRange(range) <= textLength else { return }
+        let whole = editor.string
+        guard NSMaxRange(range) <= (whole as NSString).length else { return }
 
         var actualReplacement = replacement
-        if options.useRegex {
-            if let regex = try? NSRegularExpression(pattern: needle,
-                                                     options: options.matchCase ? [] : [.caseInsensitive]) {
-                let matchedStr = (editor.string as NSString).substring(with: range)
-                actualReplacement = regex.stringByReplacingMatches(
-                    in: matchedStr,
-                    range: NSRange(location: 0, length: (matchedStr as NSString).length),
-                    withTemplate: replacement
-                )
+        if options.useRegex, let regex = findRegex(needle: needle, options: options) {
+            // Match against the whole document, restricted to this range. The
+            // old code re-matched the isolated substring, which has no
+            // surroundings: lookbehind, `^` and `\b` could not match, and the
+            // "replacement" put the original text back. Transparent bounds let
+            // lookaround see past the range; non-anchoring bounds stop `^`/`$`
+            // from treating the range edge as a line edge.
+            if let m = regex.firstMatch(in: whole,
+                                        options: [.withTransparentBounds, .withoutAnchoringBounds],
+                                        range: range),
+               m.range == range {
+                actualReplacement = regex.replacementString(for: m, in: whole, offset: 0, template: replacement)
             }
         }
 
-        editor.setSelectedRange(range)
         editor.insertText(actualReplacement, replacementRange: range)
 
-        let savedIndex = findMatchIndex
+        // The caret now sits after the replacement, so the next match is the
+        // first one at or past it.
         runFind(needle: needle, options: options) { [weak self] in
-            guard let self = self, !self.findMatches.isEmpty else { return }
-            self.findMatchIndex = min(savedIndex, self.findMatches.count - 1)
-            self.goToMatch()
+            self?.stepFromCaret(forward: true, wrap: options.wrapAround, includingSelection: true)
         }
     }
 
@@ -1866,6 +1924,10 @@ extension EditorTabViewController: NSSplitViewDelegate {
 // MARK: - NSTextViewDelegate
 
 extension EditorTabViewController: NSTextViewDelegate {
+    func undoManager(for view: NSTextView) -> UndoManager? {
+        (view as? EditorView)?.tabDocument?.undoManager
+    }
+
     func textDidChange(_ notification: Notification) {
         guard notification.object is EditorView else { return }
 
@@ -1879,11 +1941,11 @@ extension EditorTabViewController: NSTextViewDelegate {
                 findUpdateWorkItem?.cancel()
                 let workItem = DispatchWorkItem { [weak self] in
                     guard let self = self else { return }
-                    self.runFind(needle: needle, options: panel.currentOptions) { [weak self] in
-                        guard let self = self, !self.findMatches.isEmpty else { return }
-                        self.jumpToNearestMatch()
-                        self.goToMatch()
-                    }
+                    // Refresh the list, count and highlights only. Moving the
+                    // selection here would jump the caret to a match while the
+                    // user is mid-typing, so the next keystroke overwrote it.
+                    // The selection moves only on Find Next/Previous/Enter.
+                    self.runFind(needle: needle, options: panel.currentOptions)
                 }
                 findUpdateWorkItem = workItem
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: workItem)
@@ -1945,7 +2007,7 @@ extension EditorTabViewController {
         var request = FileSearchService.Request(
             needle: needle,
             replacement: replacement,
-            folder: URL(fileURLWithPath: folder),
+            folder: URL(fileURLWithPath: (folder as NSString).expandingTildeInPath),
             fileTypes: fileTypes,
             exclude: exclude,
             options: FileSearchService.Options(matchCase: options.matchCase,

@@ -171,6 +171,16 @@ final class FileSearchService {
             var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
             if !request.options.lookInSubfolders { options.insert(.skipsSubdirectoryDescendants) }
 
+            // `enumerator(at:)` never returns nil for a missing path — it just
+            // yields nothing — so a mistyped folder reported "0 matches" and
+            // read as "that text is not used anywhere".
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: request.folder.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                finish(Summary(failure: "Folder not found: \(request.folder.path)"))
+                return
+            }
+
             guard let enumerator = FileManager.default.enumerator(
                 at: request.folder,
                 includingPropertiesForKeys: Array(Self.resourceKeys),
@@ -687,6 +697,10 @@ final class FileSearchService {
         func isExcludedDir(_ name: String) -> Bool { excludeDirs.contains(name) }
 
         func accepts(_ name: String) -> Bool {
+            // A plain entry such as `package-lock.json` has no wildcard, so it
+            // lands in `excludeDirs`; it has to rule out a file of that name
+            // too, or the exclude list silently does nothing for files.
+            if excludeDirs.contains(name) { return false }
             let range = NSRange(location: 0, length: (name as NSString).length)
             if !matchesEveryName,
                !filterRegexes.contains(where: { $0.firstMatch(in: name, range: range) != nil }) {

@@ -330,6 +330,7 @@ struct EditIndexTests {
         run("fuzz: random edits vs full rebuild", testFuzzAgainstFullRebuild)
         FileIOTests.all()
         FileWatchTests.all()
+        RegressionTests.all()
 
         print("\n\(checks - failures)/\(checks) checks passed")
         if failures > 0 {

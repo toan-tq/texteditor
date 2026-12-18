@@ -20,6 +20,7 @@ swiftc -O -o "$OUT" \
     Utilities/StringLineHelpers.swift \
     Tests/EditIndexTests.swift \
     Tests/FileIOTests.swift \
-    Tests/FileWatchTests.swift
+    Tests/FileWatchTests.swift \
+    Tests/RegressionTests.swift
 
 "$OUT"

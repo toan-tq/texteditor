@@ -2,8 +2,15 @@ import AppKit
 
 /// Per-tab document state. Replaces the Java `TabData` inner class.
 ///
-/// NSTextView provides its own NSUndoManager, so no custom undo stack is needed.
+/// Each tab owns its UndoManager and hands it to its text view through
+/// `NSTextViewDelegate.undoManager(for:)`. Without that, every text view falls
+/// back to `window.undoManager`: one stack shared by all tabs, and a nil one for
+/// a tab that is not in the window, so Cmd+Z in one tab edits another.
 class TabDocument {
+
+    /// This tab's undo history. Cleared whenever the buffer is replaced by code
+    /// (open, reload), because its entries record offsets in the old text.
+    let undoManager = UndoManager()
 
     /// URL of the file on disk, or `nil` for an untitled buffer.
     var fileURL: URL?
