@@ -1,5 +1,24 @@
 import Foundation
 
+extension String {
+    /// Đổi chuỗi thay thế viết theo kiểu EmEditor sang kiểu NSRegularExpression:
+    /// `\n`, `\t` thành ký tự thật, `\1` thành `$1`. Các dãy khác (`\\`, `\$`) giữ nguyên.
+    var expandingEscapes: String {
+        var output = ""
+        var rest = makeIterator()
+        while let c = rest.next() {
+            guard c == "\\", let next = rest.next() else { output.append(c); continue }
+            switch next {
+            case "n": output.append("\n")
+            case "t": output.append("\t")
+            case "0"..."9": output.append("$"); output.append(next)
+            default: output.append(c); output.append(next)
+            }
+        }
+        return output
+    }
+}
+
 extension NSString {
     /// Returns the 0-based line number for the given character index.
     func lineNumber(at charIndex: Int) -> Int {

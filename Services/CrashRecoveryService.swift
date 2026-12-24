@@ -1,191 +1,167 @@
 import AppKit
 
-/// Singleton that periodically backs up dirty editor tabs to `~/.visualgit/backups/`.
-/// On next launch, any un-cleaned backups are offered for restoration.
-/// Ported from the backup logic in Java TextEditor.java.
-class CrashRecoveryService {
+/// Sao lưu định kỳ các tab chưa lưu để khôi phục khi app bị tắt đột ngột.
+///
+/// Mỗi lần chạy app có một thư mục riêng, mỗi tab là một file chứa đủ thông tin
+/// (đường dẫn + nội dung). Nhờ vậy một file hỏng không kéo theo file khác, hai
+/// bản app chạy cùng lúc không xoá backup của nhau, và không còn `index.txt`
+/// để bị lệch với các file `.bak`.
+final class CrashRecoveryService {
 
     static let shared = CrashRecoveryService()
 
-    /// Immutable snapshot of one tab's backup-relevant state, taken on the
-    /// main thread. All fields are value types so the background writer can
-    /// safely use them without racing the main-thread mutator.
-    struct TabSnapshot {
-        let identity: ObjectIdentifier  // stable per TabDocument lifetime
-        let filePath: String?           // doc.fileURL?.path captured on main
-        let content: String
-        let isDirty: Bool
+    struct Backup: Codable {
+        var order: Int         // thứ tự tab
+        var path: String?      // nil = tab chưa đặt tên
+        var content: String
     }
 
-    // MARK: - Configuration
+    struct TabSnapshot {
+        let id: UUID           // TabDocument.backupID
+        let version: Int       // TabDocument.version
+        let backup: Backup
+    }
 
-    private let backupDir: URL = {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".visualgit/backups")
-    }()
-
-    /// Interval between automatic backup writes (seconds).
-    private let backupInterval: TimeInterval = 10
-
-    // MARK: - State
-
+    private let root: URL
+    private let legacyFolder: URL?
+    private let session: URL
+    private var sessionLock: Int32?
+    private let queue = DispatchQueue(label: "TextEditor.backup", qos: .utility)
+    private var written: [UUID: Int] = [:]      // chỉ đụng tới bên trong `queue`
     private var timer: Timer?
 
-    /// Tracks content hash AND backup-slot index per TabDocument identity so
-    /// unchanged tabs are not re-written. The index matters: slot files are
-    /// named by position in the dirty list (`0.bak`, `1.bak`...), so when a
-    /// tab shifts position (another tab was saved/closed) it must be
-    /// re-written even with an unchanged hash — otherwise the slot file keeps
-    /// stale content while `index.txt` maps it to a different path, and a
-    /// crash restore would put the wrong content into the wrong file.
-    private var backupStates: [ObjectIdentifier: (hash: Int, index: Int)] = [:]
-    private let hashesLock = NSLock()
+    init(root: URL = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("TextEditor/Backups"),
+         legacyFolder: URL? = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".visualgit/backups")) {
+        self.root = root
+        self.legacyFolder = legacyFolder
+        session = root.appendingPathComponent(UUID().uuidString)
+    }
 
-    // MARK: - Timer Control
+    // MARK: - Ghi
 
-    /// Start the periodic backup timer.
-    ///
-    /// - Parameter snapshotProvider: A closure executed on the main thread
-    ///   that returns immutable `TabSnapshot` values for every open tab. All
-    ///   field reads of `TabDocument` happen here on the main thread so the
-    ///   background writer never touches the mutable model.
-    func start(snapshotProvider: @escaping () -> [TabSnapshot]) {
+    /// `dirtyTabs` chạy trên luồng chính và chỉ trả về các tab chưa lưu.
+    func start(dirtyTabs: @escaping () -> [TabSnapshot]) {
         stop()
-        timer = Timer.scheduledTimer(withTimeInterval: backupInterval, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            let snapshots = snapshotProvider()  // captured on main
-            DispatchQueue.global(qos: .background).async {
-                self.writeBackups(snapshots: snapshots)
-            }
+        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.write(dirtyTabs())
         }
     }
 
-    /// Invalidate and release the backup timer.
     func stop() {
         timer?.invalidate()
         timer = nil
     }
 
-    // MARK: - Writing Backups
-
-    /// Write dirty tabs to the backup directory with an `index.txt` manifest.
-    ///
-    /// Each dirty tab is written to `<n>.bak`. Tabs whose content hash has not
-    /// changed since the last write are skipped to reduce disk I/O.
-    func writeBackups(snapshots: [TabSnapshot]) {
-        // Filter to dirty tabs only; remove stale hashes for clean tabs.
-        let dirtySnapshots = snapshots.filter { $0.isDirty }
-        let cleanIDs = Set(snapshots.filter { !$0.isDirty }.map { $0.identity })
-        hashesLock.lock()
-        for id in cleanIDs {
-            backupStates.removeValue(forKey: id)
-        }
-        hashesLock.unlock()
-
-        if dirtySnapshots.isEmpty {
-            cleanupBackups()
-            return
-        }
-
-        do {
-            try FileManager.default.createDirectory(
-                at: backupDir,
-                withIntermediateDirectories: true,
-                attributes: nil
-            )
-
-            var indexLines: [String] = []
-
-            for (i, snap) in dirtySnapshots.enumerated() {
-                let hash = snap.content.hashValue
-
-                // Only skip the write when BOTH content and slot index are
-                // unchanged — an index change means this tab's content must
-                // land in a different .bak file than last cycle.
-                hashesLock.lock()
-                let prev = backupStates[snap.identity]
-                let needsWrite = prev?.hash != hash || prev?.index != i
-                hashesLock.unlock()
-                if needsWrite {
-                    let bakURL = backupDir.appendingPathComponent("\(i).bak")
-                    try snap.content.write(to: bakURL, atomically: true, encoding: .utf8)
-                    hashesLock.lock()
-                    backupStates[snap.identity] = (hash: hash, index: i)
-                    hashesLock.unlock()
-                }
-
-                indexLines.append(snap.filePath ?? "UNTITLED")
+    /// Ghi các tab đã đổi, xoá backup của tab đã lưu hoặc đã đóng.
+    /// `wait: true` = ghi xong mới trả về, và trả về `false` nếu có tab không ghi được (đĩa đầy…).
+    @discardableResult
+    func write(_ tabs: [TabSnapshot], wait: Bool = false) -> Bool {
+        let work = { [self] () -> Bool in
+            let fm = FileManager.default
+            var allSaved = true
+            if !tabs.isEmpty, sessionLock == nil {
+                try? fm.createDirectory(at: session, withIntermediateDirectories: true)
+                sessionLock = Self.lock(session)
             }
-
-            // Write manifest.
-            let indexURL = backupDir.appendingPathComponent("index.txt")
-            let indexText = indexLines.joined(separator: "\n") + "\n"
-            try indexText.write(to: indexURL, atomically: true, encoding: .utf8)
-
-            // Remove orphan .bak files from previous larger sets.
-            var orphanIndex = dirtySnapshots.count
-            while true {
-                let orphanURL = backupDir.appendingPathComponent("\(orphanIndex).bak")
-                if FileManager.default.fileExists(atPath: orphanURL.path) {
-                    try? FileManager.default.removeItem(at: orphanURL)
-                    orphanIndex += 1
-                } else {
-                    break
-                }
-            }
-        } catch {
-            // Backup is best-effort; do not disrupt the user.
-        }
-    }
-
-    // MARK: - Restoring Backups
-
-    /// Attempt to restore backups from a previous session.
-    ///
-    /// - Returns: An array of `(filePath_or_nil, content)` tuples if backups
-    ///   were found, or `nil` if there was nothing to restore.
-    ///
-    /// The backup directory is cleaned up after a successful restore.
-    func restoreBackups() -> [(String?, String)]? {
-        let indexURL = backupDir.appendingPathComponent("index.txt")
-        guard FileManager.default.fileExists(atPath: indexURL.path) else {
-            return nil
-        }
-
-        do {
-            let indexText = try String(contentsOf: indexURL, encoding: .utf8)
-            let lines = indexText
-                .components(separatedBy: .newlines)
-                .filter { !$0.isEmpty }
-
-            var restored: [(String?, String)] = []
-
-            for (i, line) in lines.enumerated() {
-                let bakURL = backupDir.appendingPathComponent("\(i).bak")
-                guard FileManager.default.fileExists(atPath: bakURL.path) else {
+            for tab in tabs {
+                let url = file(tab.id)
+                if written[tab.id] == tab.version, fm.fileExists(atPath: url.path) { continue }
+                guard let data = try? JSONEncoder().encode(tab.backup),
+                      (try? data.write(to: url, options: .atomic)) != nil else {
+                    allSaved = false
                     continue
                 }
-                let content = try String(contentsOf: bakURL, encoding: .utf8)
-                let filePath: String? = (line == "UNTITLED") ? nil : line
-                restored.append((filePath, content))
+                written[tab.id] = tab.version
             }
+            let keep = Set(tabs.map(\.id))
+            for id in written.keys where !keep.contains(id) {
+                try? fm.removeItem(at: file(id))
+                written[id] = nil
+            }
+            return allSaved
+        }
+        if wait { return queue.sync(execute: work) }
+        queue.async { _ = work() }
+        return true
+    }
 
-            cleanupBackups()
-            return restored.isEmpty ? nil : restored
-        } catch {
-            cleanupBackups()
-            return nil
+    /// Gọi khi người dùng thoát app bình thường.
+    func cleanup() {
+        stop()
+        queue.sync {
+            try? FileManager.default.removeItem(at: session)
+            written.removeAll()
+            if let fd = sessionLock { close(fd) }
+            sessionLock = nil
         }
     }
 
-    // MARK: - Cleanup
+    // MARK: - Khôi phục
 
-    /// Remove the entire backup directory and its contents.
-    func cleanupBackups() {
-        guard FileManager.default.fileExists(atPath: backupDir.path) else { return }
-        try? FileManager.default.removeItem(at: backupDir)
-        hashesLock.lock()
-        backupStates.removeAll()
-        hashesLock.unlock()
+    /// Đọc backup do các lần chạy trước để lại. Hàm này KHÔNG xoá gì. File nào
+    /// đọc lỗi thì bỏ qua và để nguyên trên đĩa.
+    func leftovers() -> (backups: [Backup], files: [URL]) {
+        let fm = FileManager.default
+        var found: [(Backup, URL)] = []
+        for folder in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            // Còn bị khoá = bản app tạo ra thư mục này vẫn đang chạy.
+            guard folder.lastPathComponent != session.lastPathComponent,
+                  let fd = Self.lock(folder) else { continue }
+            close(fd)
+            for url in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            where url.pathExtension == "json" {
+                if let data = try? Data(contentsOf: url),
+                   let backup = try? JSONDecoder().decode(Backup.self, from: data) {
+                    found.append((backup, url))
+                }
+            }
+        }
+        found += legacyLeftovers()
+        found.sort { $0.0.order < $1.0.order }
+        return (found.map(\.0), found.map(\.1))
+    }
+
+    /// Xoá các backup cũ. Chỉ gọi SAU khi `write(_:wait: true)` đã ghi lại được hết nội dung.
+    func discard(_ files: [URL]) {
+        let fm = FileManager.default
+        for url in files { try? fm.removeItem(at: url) }
+        for folder in Set(files.map { $0.deletingLastPathComponent() }) {
+            let rest = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+            if rest.allSatisfy({ $0 == ".lock" || $0 == "index.txt" }) { try? fm.removeItem(at: folder) }
+        }
+    }
+
+    /// Backup kiểu cũ ở ~/.visualgit/backups (index.txt + N.bak), để không bỏ rơi
+    /// người dùng đang nâng cấp. Có thể xoá hàm này sau vài phiên bản.
+    private func legacyLeftovers() -> [(Backup, URL)] {
+        guard let folder = legacyFolder,
+              let index = try? String(contentsOf: folder.appendingPathComponent("index.txt"), encoding: .utf8) else { return [] }
+        return index.split(separator: "\n").enumerated().compactMap { i, path in
+            let url = folder.appendingPathComponent("\(i).bak")
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return (Backup(order: i, path: path == "UNTITLED" ? nil : String(path),
+                           content: String(decoding: data, as: UTF8.self)), url)
+        }
+    }
+
+    // MARK: - Phụ trợ
+
+    private func file(_ id: UUID) -> URL {
+        session.appendingPathComponent(id.uuidString + ".json")
+    }
+
+    /// Khoá thư mục cho tới khi tiến trình kết thúc. Kể cả khi app bị kill, hệ
+    /// điều hành cũng tự nhả khoá. Trả về nil nếu bản app khác đang giữ khoá.
+    private static func lock(_ folder: URL) -> Int32? {
+        let fd = open(folder.appendingPathComponent(".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return nil
+        }
+        return fd
     }
 }

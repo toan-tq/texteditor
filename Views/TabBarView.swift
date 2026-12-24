@@ -30,7 +30,7 @@ class TabBarView: NSView {
     // MARK: - Layout constants
 
     private let tabHeight: CGFloat = 28
-    private let tabMinWidth: CGFloat = 120
+    private let tabMinWidth: CGFloat = 80
     private let tabMaxWidth: CGFloat = 200
     private let tabHorizontalPadding: CGFloat = 10
     private let tabBarLeftMargin: CGFloat = 42  // align with editor content past line number gutter
@@ -75,7 +75,7 @@ class TabBarView: NSView {
     func addTab(_ tab: Tab) {
         tabs.append(tab)
         selectedIndex = tabs.count - 1
-        needsDisplay = true
+        revealSelectedTab()
         invalidateIntrinsicContentSize()
     }
 
@@ -94,6 +94,7 @@ class TabBarView: NSView {
         }
 
         hoveredTabIndex = -1
+        revealSelectedTab()
         needsDisplay = true
     }
 
@@ -106,7 +107,7 @@ class TabBarView: NSView {
     func selectTab(at index: Int) {
         guard tabs.indices.contains(index) else { return }
         selectedIndex = index
-        needsDisplay = true
+        revealSelectedTab()
     }
 
     // MARK: - Geometry helpers
@@ -119,9 +120,36 @@ class TabBarView: NSView {
     }
 
     /// Returns the frame rect for the tab at the given index.
-    private func tabRect(at index: Int) -> NSRect {
+    func tabRect(at index: Int) -> NSRect {
         let w = tabWidth()
-        return NSRect(x: tabBarLeftMargin + CGFloat(index) * w, y: 0, width: w, height: tabHeight)
+        return NSRect(x: tabBarLeftMargin + CGFloat(index) * w - scrollX, y: 0, width: w, height: tabHeight)
+    }
+
+    /// Độ lệch cuộn ngang khi các tab rộng hơn thanh tab.
+    private var scrollX: CGFloat = 0
+    private var roomForTabs: CGFloat { bounds.width - tabBarLeftMargin }
+
+    private func scrollTabs(to x: CGFloat) {
+        scrollX = max(0, min(x, CGFloat(tabs.count) * tabWidth() - roomForTabs))
+        needsDisplay = true
+    }
+
+    /// Cuộn vừa đủ để thấy trọn tab đang chọn.
+    private func revealSelectedTab() {
+        guard selectedIndex >= 0 else { return }
+        let w = tabWidth()
+        let start = CGFloat(selectedIndex) * w
+        scrollTabs(to: min(max(scrollX, start + w - roomForTabs), start))
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let useX = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+        scrollTabs(to: scrollX - (useX ? event.scrollingDeltaX : event.scrollingDeltaY))
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        revealSelectedTab()
     }
 
     /// Returns the rect for the close button within a tab rect.
@@ -133,6 +161,7 @@ class TabBarView: NSView {
 
     /// Returns the index of the tab under the given point, or -1 if none.
     private func tabIndex(at point: NSPoint) -> Int {
+        guard point.x >= tabBarLeftMargin else { return -1 }
         for i in tabs.indices {
             if tabRect(at: i).contains(point) { return i }
         }
@@ -149,6 +178,8 @@ class TabBarView: NSView {
         let font = AppTheme.tabBarFont
         let w = tabWidth()
 
+        NSGraphicsContext.saveGraphicsState()
+        NSRect(x: tabBarLeftMargin, y: 0, width: roomForTabs, height: tabHeight).clip()
         for i in tabs.indices {
             let rect = tabRect(at: i)
             let isSelected = (i == selectedIndex)
@@ -223,6 +254,8 @@ class TabBarView: NSView {
             }
         }
 
+        NSGraphicsContext.restoreGraphicsState()
+
         // Bottom border line for the tab bar
         NSColor(white: 0.70, alpha: 1.0).setFill()
         NSRect(x: 0, y: tabHeight - 1, width: bounds.width, height: 1).fill()
@@ -288,7 +321,7 @@ class TabBarView: NSView {
 
         // Calculate target index from mouse X position. Tabs start at
         // tabBarLeftMargin, so subtract it or every boundary lands early.
-        let targetIndex = max(0, min(tabs.count - 1, Int((point.x - tabBarLeftMargin) / tabWidth())))
+        let targetIndex = max(0, min(tabs.count - 1, Int((point.x - tabBarLeftMargin + scrollX) / tabWidth())))
         if targetIndex != dragSourceIndex {
             // Reorder locally
             let tab = tabs.remove(at: dragSourceIndex)

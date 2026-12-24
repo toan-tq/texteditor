@@ -28,6 +28,13 @@ class MainWindowController: NSWindowController {
         self.init(window: window)
         window.delegate = self
         window.contentViewController = editorTabVC
+        // Gán contentViewController làm cửa sổ co về 800x600 của view.
+        window.setContentSize(NSSize(width: w, height: h))
+        window.center()
+        window.setFrameUsingName("MainWindow")          // đã lưu lần trước thì dùng lại
+        window.setFrameAutosaveName("MainWindow")
+        // Các màu trong AppTheme là màu sáng cố định. Bỏ dòng này khi có bộ màu tối.
+        window.appearance = NSAppearance(named: .aqua)
 
         editorTabVC.windowController = self
     }
@@ -39,8 +46,7 @@ class MainWindowController: NSWindowController {
     func canClose() -> Bool {
         guard editorTabVC.confirmDiscardAll() else { return false }
         closingConfirmed = true
-        CrashRecoveryService.shared.stop()
-        CrashRecoveryService.shared.cleanupBackups()
+        CrashRecoveryService.shared.cleanup()
         return true
     }
 
@@ -66,26 +72,15 @@ class MainWindowController: NSWindowController {
     }
 
     func startCrashRecovery() {
-        if let restored = CrashRecoveryService.shared.restoreBackups() {
-            for (filePath, content) in restored {
-                let url = filePath.map { URL(fileURLWithPath: $0) }
-                editorTabVC.restoreTab(content: content, originalURL: url)
-            }
+        let service = CrashRecoveryService.shared
+        let old = service.leftovers()
+        for backup in old.backups {
+            editorTabVC.restoreTab(content: backup.content,
+                                   originalURL: backup.path.map { URL(fileURLWithPath: $0) })
         }
-        CrashRecoveryService.shared.start { [weak self] in
-            // Runs on main thread (Timer fires on main runloop). Capture every
-            // mutable TabDocument field into an immutable snapshot so the
-            // background writer never reads them concurrently with edits.
-            guard let self = self else { return [] }
-            return self.editorTabVC.tabs.map { tab in
-                CrashRecoveryService.TabSnapshot(
-                    identity: ObjectIdentifier(tab.document),
-                    filePath: tab.document.fileURL?.path,
-                    content: tab.editorView.string,
-                    isDirty: tab.document.isDirty
-                )
-            }
-        }
+        // Ghi lại vào thư mục của lần chạy này TRƯỚC, rồi mới xoá bản cũ.
+        if service.write(editorTabVC.dirtySnapshots(), wait: true) { service.discard(old.files) }
+        service.start { [weak self] in self?.editorTabVC.dirtySnapshots() ?? [] }
     }
 }
 

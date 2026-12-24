@@ -12,4 +12,6 @@ class AtomicFlag {
 enum KeyCode {
     static let escape: UInt16 = 53
     static let returnKey: UInt16 = 36
+    static let home: UInt16 = 115
+    static let end: UInt16 = 119
 }

@@ -9,18 +9,19 @@ protocol FindPanelDelegate: AnyObject {
     func findPanel(_ panel: FindPanelController, searchTextChanged needle: String, options: FindOptions)
 }
 
-struct FindOptions {
+struct FindOptions: Equatable {
     var matchCase: Bool = false
     var wholeWord: Bool = false
     var useRegex: Bool = false
     var wrapAround: Bool = true
+    var inSelection: Bool = false
 }
 
-class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDelegate {
+class FindPanelController: NSWindowController, NSComboBoxDelegate, NSWindowDelegate {
     weak var delegate: FindPanelDelegate?
 
-    private let findField = NSTextField()
-    private let replaceField = NSTextField()
+    private let findField = NSComboBox()
+    private let replaceField = NSComboBox()
     private let findLabel = NSTextField(labelWithString: "Find what:")
     private let replaceLabel = NSTextField(labelWithString: "Replace with:")
     private let matchCountLabel = NSTextField(labelWithString: "")
@@ -29,6 +30,7 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
     private let wholeWordButton = NSButton(checkboxWithTitle: "Match Whole Word", target: nil, action: nil)
     private let regexButton = NSButton(checkboxWithTitle: "Use Regular Expressions", target: nil, action: nil)
     private let wrapButton = NSButton(checkboxWithTitle: "Wrap Around", target: nil, action: nil)
+    private let inSelectionButton = NSButton(checkboxWithTitle: "In Selection", target: nil, action: nil)
 
     private let findNextButton = NSButton(title: "Find Next", target: nil, action: nil)
     private let findPrevButton = NSButton(title: "Find Previous", target: nil, action: nil)
@@ -93,7 +95,9 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
         // Configure replace field
         replaceField.font = AppTheme.monoFont(size: AppTheme.fontSize)
         replaceField.placeholderString = "Replacement text"
+        replaceField.delegate = self
         replaceField.translatesAutoresizingMaskIntoConstraints = false
+        for field in [findField, replaceField] { field.numberOfVisibleItems = 12 }
 
         // Labels
         findLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -120,6 +124,8 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
         regexButton.action = #selector(optionChanged)
         wrapButton.target = self
         wrapButton.action = #selector(optionChanged)
+        inSelectionButton.target = self
+        inSelectionButton.action = #selector(optionChanged)
 
         // Buttons
         findNextButton.target = self
@@ -171,7 +177,7 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
         buttonStack.translatesAutoresizingMaskIntoConstraints = false
 
         // Options row: 2x2 grid
-        let optLeftCol = NSStackView(views: [matchCaseButton, regexButton])
+        let optLeftCol = NSStackView(views: [matchCaseButton, regexButton, inSelectionButton])
         optLeftCol.orientation = .vertical
         optLeftCol.alignment = .leading
         optLeftCol.spacing = 4
@@ -186,6 +192,7 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
         let optionsRow = NSStackView(views: [optLeftCol, optRightCol])
         optionsRow.orientation = .horizontal
         optionsRow.spacing = 16
+        optionsRow.alignment = .top
         optionsRow.translatesAutoresizingMaskIntoConstraints = false
 
         // Add all subviews
@@ -269,7 +276,7 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
             }
 
             // Escape -> close
-            if event.keyCode == KeyCode.escape {
+            if event.keyCode == KeyCode.escape, !self.isListOpen {
                 self.closeClicked()
                 return nil
             }
@@ -331,8 +338,41 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
             matchCase: matchCaseButton.state == .on,
             wholeWord: wholeWordButton.state == .on,
             useRegex: regexButton.state == .on,
-            wrapAround: wrapButton.state == .on
+            wrapAround: wrapButton.state == .on,
+            inSelection: inSelectionButton.state == .on
         )
+    }
+
+    /// Mỗi lần mở khung: bỏ "In Selection" của lần trước, nếu không lần tìm mới sẽ lặng lẽ chỉ
+    /// tìm trong một đoạn. Nạp lại danh sách từ khoá đã dùng.
+    func resetForNewSearch() {
+        inSelectionButton.state = .off
+        reloadHistory()
+    }
+
+    private func reloadHistory() {
+        for (field, kind) in [(findField, EditorSettings.History.find), (replaceField, .replace)] {
+            field.removeAllItems()
+            field.addItems(withObjectValues: EditorSettings.history(kind))
+        }
+    }
+
+    private func rememberWords(replacing: Bool = false) {
+        EditorSettings.remember(findField.stringValue, in: .find)
+        if replacing { EditorSettings.remember(replaceField.stringValue, in: .replace) }
+        reloadHistory()
+    }
+
+    /// Đang mở danh sách từ khoá thì Enter là chọn một mục, Esc là đóng danh sách.
+    private var isListOpen = false
+    func comboBoxWillPopUp(_ notification: Notification) { isListOpen = true }
+    func comboBoxWillDismiss(_ notification: Notification) {
+        let inFindField = notification.object as? NSComboBox === findField
+        // Mục vừa chọn chỉ được ghi vào ô chữ sau thông báo này, nên chờ sang nhịp sau rồi tìm lại.
+        DispatchQueue.main.async { [weak self] in
+            self?.isListOpen = false
+            if inFindField { self?.optionChanged() }
+        }
     }
 
     var findText: String {
@@ -359,14 +399,12 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
-    // Also handle Enter in the replace field (not the default button)
+    // Enter ở cả hai ô đều là Find Next.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            if control === replaceField {
-                // Enter in replace field -> find next
-                findNextClicked()
-                return true
-            }
+            if isListOpen { return false }
+            findNextClicked()
+            return true
         }
         return false
     }
@@ -389,24 +427,28 @@ class FindPanelController: NSWindowController, NSTextFieldDelegate, NSWindowDele
     @objc private func findNextClicked() {
         let needle = findField.stringValue
         guard !needle.isEmpty else { return }
+        rememberWords()
         delegate?.findPanel(self, findNext: needle, options: currentOptions)
     }
 
     @objc private func findPrevClicked() {
         let needle = findField.stringValue
         guard !needle.isEmpty else { return }
+        rememberWords()
         delegate?.findPanel(self, findPrev: needle, options: currentOptions)
     }
 
     @objc private func replaceClicked() {
         let needle = findField.stringValue
         guard !needle.isEmpty else { return }
+        rememberWords(replacing: true)
         delegate?.findPanel(self, replace: needle, with: replaceField.stringValue, options: currentOptions)
     }
 
     @objc private func replaceAllClicked() {
         let needle = findField.stringValue
         guard !needle.isEmpty else { return }
+        rememberWords(replacing: true)
         delegate?.findPanel(self, replaceAll: needle, with: replaceField.stringValue, options: currentOptions)
     }
 

@@ -184,6 +184,17 @@ class DirSearchResultsView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         tableView.noteNumberOfRowsChanged()
     }
 
+    /// Mở kết quả kế tiếp hoặc trước đó. Hết danh sách thì quay vòng.
+    func step(_ direction: Int) {
+        guard !results.isEmpty else { NSSound.beep(); return }
+        let selected = tableView.selectedRow
+        let row = selected < 0 ? (direction > 0 ? 0 : results.count - 1)
+                               : (selected + direction + results.count) % results.count
+        tableView.selectRowIndexes([row], byExtendingSelection: false)
+        tableView.scrollRowToVisible(row)
+        delegate?.dirSearchResults(self, didSelectResult: results[row])
+    }
+
     func setStatus(_ text: String) {
         statusLabel.stringValue = text
     }

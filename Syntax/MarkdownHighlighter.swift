@@ -10,39 +10,6 @@ import AppKit
 /// Called by `SyntaxHighlighter` when the document language is `.markdown`.
 enum MarkdownHighlighter {
 
-    // MARK: - Public Entry Point
-
-    /// Highlight markdown syntax in a range of the text storage.
-    static func highlightRange(
-        _ range: NSRange,
-        in textStorage: NSTextStorage,
-        document: TabDocument
-    ) {
-        let text = textStorage.string as NSString
-
-        // The fenced code-block cache is refreshed by
-        // `SyntaxHighlighter.refreshMultiLineCache` before this runs, so that
-        // the lines whose state flipped are inside `range`.
-
-        // Process line by line with incremental line index tracking.
-        var lineIndex = document.lineIndex(forCharOffset: range.location)
-        text.enumerateSubstrings(
-            in: range,
-            options: [.byLines, .substringNotRequired]
-        ) { _, lineRange, _, _ in
-            let line = text.substring(with: lineRange)
-            let inCodeBlock: Bool
-            if lineIndex < document.codeBlockLineStarts.count {
-                inCodeBlock = document.codeBlockLineStarts[lineIndex]
-            } else {
-                inCodeBlock = false
-            }
-            highlightMarkdownLine(line, offset: lineRange.location,
-                                  inCodeBlock: inCodeBlock, in: textStorage)
-            lineIndex += 1
-        }
-    }
-
     // MARK: - Per-Line Dispatch (port of highlightMarkdownLine, lines 251-355)
 
     /// Classify the line and apply block-level styling, then delegate to
@@ -304,9 +271,5 @@ enum MarkdownHighlighter {
         _ font: NSFont, range: NSRange, in ts: NSTextStorage
     ) {
         ts.safeAddAttribute(.font, value: font, range: range)
-    }
-
-    private static func lineNumber(for charIndex: Int, in text: NSString) -> Int {
-        text.lineNumber(at: charIndex)
     }
 }

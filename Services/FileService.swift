@@ -15,6 +15,16 @@ class FileService {
         case lf      // \n   — Unix, macOS
         case crlf    // \r\n — Windows
         case cr      // \r   — classic Mac (rare)
+
+        static let all: [LineEnding] = [.crlf, .lf, .cr]
+
+        var displayName: String {
+            switch self {
+            case .lf: return "LF"
+            case .crlf: return "CRLF"
+            case .cr: return "CR"
+            }
+        }
     }
 
     /// Detect the dominant line ending in decoded text. Probes the leading
@@ -67,51 +77,43 @@ class FileService {
 
     // MARK: - Encodings
 
-    /// On-disk text encoding. Recorded at open and replayed at save so a file
-    /// keeps the encoding it arrived in — rewriting a Windows UTF-16 file as
-    /// UTF-8 is a silent, whole-file change to something we were only asked
-    /// to edit a line of.
-    enum TextEncoding {
-        case utf8
-        case utf16LE, utf16BE
-        case utf32LE, utf32BE
-        case isoLatin1
+    /// Bảng mã của file. Nhớ lúc mở và dùng lại lúc lưu, để sửa một dòng không làm đổi cả file.
+    struct TextEncoding: Equatable {
+        let displayName: String
+        let stringEncoding: String.Encoding
+        /// Byte-order mark, chỉ ghi ra nếu file vốn có hoặc người dùng chọn.
+        var bom: [UInt8] = []
 
-        var stringEncoding: String.Encoding {
-            switch self {
-            case .utf8:      return .utf8
-            case .utf16LE:   return .utf16LittleEndian
-            case .utf16BE:   return .utf16BigEndian
-            case .utf32LE:   return .utf32LittleEndian
-            case .utf32BE:   return .utf32BigEndian
-            case .isoLatin1: return .isoLatin1
-            }
+        static let utf8 = TextEncoding(displayName: "UTF-8", stringEncoding: .utf8, bom: [0xEF, 0xBB, 0xBF])
+        static let utf16LE = TextEncoding(displayName: "UTF-16 LE", stringEncoding: .utf16LittleEndian, bom: [0xFF, 0xFE])
+        static let utf16BE = TextEncoding(displayName: "UTF-16 BE", stringEncoding: .utf16BigEndian, bom: [0xFE, 0xFF])
+        static let utf32LE = TextEncoding(displayName: "UTF-32 LE", stringEncoding: .utf32LittleEndian, bom: [0xFF, 0xFE, 0, 0])
+        static let utf32BE = TextEncoding(displayName: "UTF-32 BE", stringEncoding: .utf32BigEndian, bom: [0, 0, 0xFE, 0xFF])
+        static let windows1252 = TextEncoding(displayName: "Windows-1252", stringEncoding: .windowsCP1252)
+        static let isoLatin1 = TextEncoding(displayName: "ISO-8859-1", stringEncoding: .isoLatin1)
+        static let windows1258 = named("Vietnamese (Windows-1258)", .windowsVietnamese)
+
+        /// Các bảng mã có trong menu. Muốn thêm một bảng mã thì thêm một dòng ở đây.
+        static let all: [TextEncoding] = [
+            .utf8, .utf16LE, .utf16BE, .windows1252, .isoLatin1,
+            .windows1258,
+            named("Cyrillic (Windows-1251)", .windowsCyrillic),
+            named("Japanese (Shift-JIS)", .dosJapanese),
+            named("Japanese (EUC-JP)", .EUC_JP),
+            named("Chinese Simplified (GB18030)", .GB_18030_2000),
+            named("Chinese Traditional (Big5)", .big5),
+            named("Korean (CP949)", .dosKorean),
+        ]
+
+        private static func named(_ name: String, _ encoding: CFStringEncodings) -> TextEncoding {
+            let raw = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(encoding.rawValue))
+            return TextEncoding(displayName: name, stringEncoding: String.Encoding(rawValue: raw))
         }
 
-        /// Byte-order mark for this encoding, written only if the file we read
-        /// had one. The explicit-endian `String.Encoding` values never emit a
-        /// BOM themselves, so we prepend these by hand.
-        var bom: [UInt8] {
-            switch self {
-            case .utf8:      return [0xEF, 0xBB, 0xBF]
-            case .utf16LE:   return [0xFF, 0xFE]
-            case .utf16BE:   return [0xFE, 0xFF]
-            case .utf32LE:   return [0xFF, 0xFE, 0x00, 0x00]
-            case .utf32BE:   return [0x00, 0x00, 0xFE, 0xFF]
-            case .isoLatin1: return []
-            }
-        }
-
-        var displayName: String {
-            switch self {
-            case .utf8:      return "UTF-8"
-            case .utf16LE:   return "UTF-16 LE"
-            case .utf16BE:   return "UTF-16 BE"
-            case .utf32LE:   return "UTF-32 LE"
-            case .utf32BE:   return "UTF-32 BE"
-            case .isoLatin1: return "ISO-8859-1"
-            }
-        }
+        /// Các lựa chọn khi lưu. UTF-8 có BOM là một mục riêng vì Excel trên Windows cần nó.
+        static let saveChoices: [(name: String, encoding: TextEncoding, hasBOM: Bool)] =
+            [("UTF-8", .utf8, false), ("UTF-8 with BOM", .utf8, true)]
+            + all.dropFirst().map { ($0.displayName, $0, !$0.bom.isEmpty) }
     }
 
     /// Identifies the encoding from a leading byte-order mark, if there is one.
@@ -238,13 +240,13 @@ class FileService {
     /// Read file content, resolving the encoding from a BOM when there is one
     /// and from the byte pattern otherwise. Throws if the file looks binary.
     /// Returns the content normalized to LF for in-memory use.
-    func readFile(at url: URL) throws -> ReadResult {
+    func readFile(at url: URL, as chosen: TextEncoding? = nil) throws -> ReadResult {
         // Stat before reading: if the file changes while we read it, we'd
         // rather record the older state and warn on the next save than record
         // the newer one and overwrite silently.
         let diskState = FileService.diskState(of: url)
         let data = try Data(contentsOf: url)
-        let decoded = try FileService.decode(data)
+        let decoded = try chosen.map { try FileService.decode(data, as: $0) } ?? FileService.decode(data)
         let lineEnding = FileService.detectLineEnding(in: decoded.text)
 
         return ReadResult(
@@ -285,8 +287,28 @@ class FileService {
         }
 
         if let text = String(data: data, encoding: .utf8) { return (text, .utf8, false) }
+        // 0x80–0x9F là ký tự điều khiển trong ISO-8859-1 nhưng là “ ” – € … trong Windows-1252.
+        if data.contains(where: { 0x80...0x9F ~= $0 }),
+           let text = String(data: data, encoding: .windowsCP1252) { return (text, .windows1252, false) }
         if let text = String(data: data, encoding: .isoLatin1) { return (text, .isoLatin1, false) }
         throw decodeError
+    }
+
+    /// Đọc theo bảng mã người dùng chọn, không đoán.
+    static func decode(_ data: Data, as encoding: TextEncoding) throws -> (text: String, encoding: TextEncoding, hasBOM: Bool) {
+        let hasBOM = !encoding.bom.isEmpty && data.starts(with: encoding.bom)
+        guard let text = String(data: hasBOM ? data.dropFirst(encoding.bom.count) : data,
+                                encoding: encoding.stringEncoding) else {
+            throw NSError(domain: "FileService", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "This file can’t be read as \(encoding.displayName)."])
+        }
+        return (text, encoding, hasBOM)
+    }
+
+    /// UTF-16 hoặc UTF-32: có byte 0 xen giữa các chữ nên không tìm được trên byte thô.
+    static func isWideText(_ head: Data) -> Bool {
+        if let encoding = detectBOM(head) { return encoding != .utf8 }
+        return sniffBOMlessUTF16(head) != nil
     }
 
     private static let decodeError = NSError(
@@ -299,7 +321,33 @@ class FileService {
 
     /// Whether `content` survives being written in `encoding` without loss.
     func canEncode(_ content: String, as encoding: TextEncoding) -> Bool {
-        content.data(using: encoding.stringEncoding) != nil
+        FileService.encode(content, as: encoding) != nil
+    }
+
+    /// Đổi văn bản sang byte. Trả về `nil` nếu có ký tự mà bảng mã không chứa được.
+    static func encode(_ text: String, as encoding: TextEncoding) -> Data? {
+        if let data = text.data(using: encoding.stringEncoding) { return data }
+        guard encoding == .windows1258 else { return nil }
+        // Windows-1258 không có chữ "ế", phải viết "ê" rồi tới dấu sắc. macOS không tự tách.
+        var separated = ""
+        var known: [Unicode.Scalar: String] = [:]       // mỗi chữ chỉ phải tách một lần
+        for letter in text.unicodeScalars {
+            if letter.isASCII { separated.unicodeScalars.append(letter); continue }
+            let parts = known[letter] ?? separatingTone(letter)
+            known[letter] = parts
+            separated += parts
+        }
+        return separated.data(using: encoding.stringEncoding)
+    }
+
+    private static func separatingTone(_ letter: Unicode.Scalar) -> String {
+        let whole = String(letter)
+        let tones = "\u{300}\u{301}\u{303}\u{309}\u{323}".unicodeScalars      // huyền, sắc, ngã, hỏi, nặng
+        let parts = whole.decomposedStringWithCanonicalMapping.unicodeScalars
+        guard whole.data(using: TextEncoding.windows1258.stringEncoding) == nil,
+              let tone = parts.first(where: { tones.contains($0) }) else { return whole }
+        let rest = String(String.UnicodeScalarView(parts.filter { $0 != tone }))
+        return rest.precomposedStringWithCanonicalMapping + String(tone)
     }
 
     /// Save a string to the given URL, converting LF back to the requested
@@ -315,7 +363,7 @@ class FileService {
         // ISO-8859-1 (and the fixed-width UTF forms, for unpaired surrogates)
         // can't represent everything the user may have typed. Refuse rather
         // than write a lossy file or silently promote it to UTF-8.
-        guard var data = output.data(using: encoding.stringEncoding) else {
+        guard var data = FileService.encode(output, as: encoding) else {
             throw NSError(domain: "FileService", code: 3, userInfo: [
                 NSLocalizedDescriptionKey:
                     "This text can't be written as \(encoding.displayName). "
@@ -351,7 +399,10 @@ class FileService {
 
         // Replacing a hard-linked file would silently detach it from its other
         // names, so trade atomicity for identity in that (rare) case.
-        guard info.st_nlink <= 1 else {
+        // Thư mục chỉ đọc thì không tạo được file tạm, nhưng bản thân file vẫn
+        // có thể ghi được: ghi thẳng vào nó.
+        let folder = target.deletingLastPathComponent().path
+        guard info.st_nlink <= 1, access(folder, W_OK) == 0 else {
             try writeInPlace(data, toPath: path)
             return
         }

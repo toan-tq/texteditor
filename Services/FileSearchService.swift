@@ -32,6 +32,7 @@ final class FileSearchService {
         var wholeWord = false
         var useRegex = false
         var lookInSubfolders = true
+        var includeHidden = false
     }
 
     struct Request {
@@ -46,6 +47,7 @@ final class FileSearchService {
         /// Replacing is never capped — a half-replaced file is worse than a
         /// long wait — but its result rows still are.
         var maxMatches: Int = 5000
+        /// Áp dụng khi phải nạp cả file vào bộ nhớ: lúc thay thế, và lúc tìm trong file UTF-16.
         var maxFileSize: Int = 100_000_000
         /// Paths that must not be rewritten (open tabs with unsaved edits).
         var skipPaths: Set<String> = []
@@ -64,6 +66,8 @@ final class FileSearchService {
         var filesSearched = 0
         var modifiedPaths: [String] = []
         var skippedPaths: [String] = []
+        /// File bị bỏ qua vì lớn hơn `maxFileSize`.
+        var tooLargePaths: [String] = []
         var cancelled = false
         var limitReached = false
         /// Set when the run never got started (bad folder, bad regex).
@@ -198,16 +202,21 @@ final class FileSearchService {
                 let name = url.lastPathComponent
                 guard let values = try? url.resourceValues(forKeys: Self.resourceKeys) else { continue }
 
+                let isHidden = name.hasPrefix(".") && !request.options.includeHidden
                 if values.isDirectory == true {
-                    if name.hasPrefix(".") || filter.isExcludedDir(name) {
+                    if isHidden || filter.isExcludedDir(name) {
                         enumerator.skipDescendants()
                     }
                     continue
                 }
-                guard values.isRegularFile == true, !name.hasPrefix(".") else { continue }
-                if let size = values.fileSize, size == 0 || size > request.maxFileSize { continue }
+                guard values.isRegularFile == true, !isHidden, values.fileSize != 0 else { continue }
                 if FileService.isBinaryFile(url) { continue }
                 guard filter.accepts(name) else { continue }
+                if let size = values.fileSize, size > request.maxFileSize,
+                   request.replacement != nil || Self.isWideText(url) {
+                    shared.noteTooLarge(url.path)
+                    continue
+                }
 
                 shared.noteFound()
                 slots.wait()
@@ -285,9 +294,7 @@ final class FileSearchService {
         // Search skips anything the byte reader calls binary, and replace has to
         // draw the line in the same place. Otherwise a regex replace — which has
         // no prefilter to stop it — would rewrite files the search reported no
-        // matches in at all. UTF-16 text is the case that actually shows up:
-        // ASCII content interleaved with NUL reads as binary here, even though
-        // the editor itself opens it fine.
+        // matches in at all.
         if Self.looksBinary(url) {
             shared.commitFile(results: [], matches: 0, rowCap: request.maxMatches)
             return
@@ -378,7 +385,27 @@ final class FileSearchService {
             break
         }
         guard count > 0 else { return false }
-        return buffer.withUnsafeBufferPointer { memchr($0.baseAddress, 0, count) != nil }
+        let head = Data(buffer[..<count])
+        return head.contains(0) && !FileService.isWideText(head)
+    }
+
+    /// Xem vài KB đầu để biết file có phải UTF-16 / UTF-32 không.
+    private static func isWideText(_ url: URL) -> Bool {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        return FileService.isWideText((try? file.read(upToCount: binarySniffBytes)) ?? Data())
+    }
+
+    /// File UTF-16 / UTF-32: đổi cả file sang UTF-8 rồi đưa từng dòng cho `body`.
+    private static func enumerateWideLines(of url: URL, body: (UnsafeBufferPointer<UInt8>, Int) -> Bool) -> Bool {
+        guard let read = try? FileService.shared.readFile(at: url) else { return false }
+        var text = read.content
+        return text.withUTF8 { bytes in
+            for (index, line) in bytes.split(separator: 0x0A, omittingEmptySubsequences: false).enumerated() {
+                if !body(UnsafeBufferPointer(rebasing: line), index + 1) { return false }
+            }
+            return true
+        }
     }
 
     /// Feeds `body` one LF-delimited line at a time (any trailing CR stripped),
@@ -436,10 +463,12 @@ final class FileSearchService {
 
             if !sniffed {
                 sniffed = true
-                let looksBinary = buffer.withUnsafeBufferPointer {
-                    memchr($0.baseAddress, 0, min(bytesRead, binarySniffBytes)) != nil
+                let head = Data(buffer[..<min(bytesRead, binarySniffBytes)])
+                let hasZero = head.contains(0)
+                if hasZero || head.first == 0xFF || head.first == 0xFE, FileService.isWideText(head) {
+                    return enumerateWideLines(of: url, body: body)
                 }
-                if looksBinary { return false }
+                if hasZero { return false }
             }
 
             buffer.withUnsafeBufferPointer { raw in
@@ -612,10 +641,11 @@ final class FileSearchService {
                     .filter { $0.range.length > 0 && (!wholeWord || text.isWholeWord(range: $0.range)) }
                 guard !matches.isEmpty else { return (line, 0) }
                 let mutable = NSMutableString(string: line)
+                let template = replacement.expandingEscapes
                 for match in matches.reversed() {
                     // Template expansion ($1, $2...) resolved against the original line.
                     let expanded = regex.replacementString(for: match, in: line, offset: 0,
-                                                           template: replacement)
+                                                           template: template)
                     mutable.replaceCharacters(in: match.range, with: expanded)
                 }
                 return (mutable as String, matches.count)
@@ -746,6 +776,7 @@ final class FileSearchService {
         private var scanning = true
         private var modified: [String] = []
         private var skipped: [String] = []
+        private var tooLarge: [String] = []
 
         var matchTotal: Int {
             lock.lock(); defer { lock.unlock() }
@@ -766,6 +797,10 @@ final class FileSearchService {
 
         func noteSkipped(_ path: String) {
             lock.lock(); skipped.append(path); lock.unlock()
+        }
+
+        func noteTooLarge(_ path: String) {
+            lock.lock(); tooLarge.append(path); lock.unlock()
         }
 
         func commitFile(results: [DirSearchResult], matches count: Int, rowCap: Int) {
@@ -794,7 +829,7 @@ final class FileSearchService {
         func summary(cancelled: Bool, limitReached: Bool) -> Summary {
             lock.lock(); defer { lock.unlock() }
             return Summary(matches: matches, filesSearched: filesSearched,
-                           modifiedPaths: modified, skippedPaths: skipped,
+                           modifiedPaths: modified, skippedPaths: skipped, tooLargePaths: tooLarge,
                            cancelled: cancelled, limitReached: limitReached)
         }
     }

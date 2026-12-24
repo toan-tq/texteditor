@@ -19,6 +19,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainMenu.setup()
+        if let font = EditorSettings.font { AppTheme.baseFont = font }
         let wc = MainWindowController()
         mainWindowController = wc
         wc.window?.makeKeyAndOrderFront(nil)

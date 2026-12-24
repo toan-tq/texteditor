@@ -18,6 +18,16 @@ class TabDocument {
     /// Whether the buffer has unsaved modifications.
     var isDirty: Bool = false
 
+    /// `true` khi file còn đang được đọc từ đĩa. Tab chưa có nội dung thật nên
+    /// không được gõ và không được lưu.
+    var isLoading: Bool = false
+
+    /// Tên file backup của tab này.
+    let backupID = UUID()
+
+    /// Tăng 1 sau mỗi lần sửa. Backup so số này thay vì băm cả văn bản.
+    var version: Int = 0
+
     /// Snapshot of the last-saved content, used to detect dirty state after undo/redo.
     var savedContent: String = ""
 
@@ -40,6 +50,9 @@ class TabDocument {
     /// not come back as UTF-8. New untitled buffers get UTF-8 without a BOM.
     var encoding: FileService.TextEncoding = .utf8
     var hasBOM: Bool = false
+
+    /// Người dùng đã tự chọn bảng mã. Khi nạp lại file thì dùng tiếp bảng mã đó, không đoán lại.
+    var keepsEncoding: Bool = false
 
     /// What the file looked like on disk when we last read or wrote it, used
     /// to spot another program editing it underneath us. `nil` for a buffer
@@ -94,8 +107,7 @@ class TabDocument {
             }
         }
         lineStartOffsets = offsets
-        blockCommentLineStarts = []
-        codeBlockLineStarts = []
+        lineStates = []
         markSyntaxDirtyAll()
     }
 
@@ -116,8 +128,10 @@ class TabDocument {
         if editStart == 0 && editEnd >= newText.length {
             rebuildLineIndex(from: newText)
             bookmarks.removeAll()
+            searchScope = nil
             return
         }
+        updateSearchScope(from: editStart, to: editEnd, delta: delta)
 
         // Find which line the edit starts in (binary search).
         let editLineIdx = lineIndex(forCharOffset: editStart)
@@ -183,8 +197,11 @@ class TabDocument {
                                         destroyedLines: Range<Int>) {
         guard removed != 0 || inserted != 0 else { return }
 
-        TabDocument.spliceFlags(&blockCommentLineStarts, first: line + 1, removed: removed, inserted: inserted)
-        TabDocument.spliceFlags(&codeBlockLineStarts, first: line + 1, removed: removed, inserted: inserted)
+        // Dòng mới tạm mang trạng thái bình thường; bộ tô màu tính lại trước khi dùng.
+        if line < lineStates.count {
+            lineStates.replaceSubrange((line + 1)..<min(line + 1 + removed, lineStates.count),
+                                       with: repeatElement(LineState(), count: inserted))
+        }
 
         guard !bookmarks.isEmpty else { return }
         let shift = inserted - removed
@@ -202,13 +219,15 @@ class TabDocument {
         bookmarks = moved
     }
 
-    /// Splices a per-line flag array in place. Inserted lines get `false` and
-    /// are covered by the pending rescan window, which rewrites them before
-    /// anything reads them.
-    private static func spliceFlags(_ flags: inout [Bool], first: Int, removed: Int, inserted: Int) {
-        guard !flags.isEmpty, first <= flags.count else { return }
-        let end = min(first + removed, flags.count)
-        flags.replaceSubrange(first..<end, with: repeatElement(false, count: inserted))
+    private func updateSearchScope(from start: Int, to end: Int, delta: Int) {
+        guard let scope = searchScope else { return }
+        let oldEnd = end - delta        // cuối phần bị sửa, tính theo văn bản trước khi sửa
+        if oldEnd <= scope.location {
+            searchScope?.location += delta
+        } else if start < NSMaxRange(scope) {
+            let newStart = min(scope.location, start)
+            searchScope = NSRange(location: newStart, length: max(NSMaxRange(scope) + delta, end) - newStart)
+        }
     }
 
     /// Returns the 0-based line index for the given character offset. O(log n).
@@ -231,13 +250,11 @@ class TabDocument {
 
     // MARK: - Multi-line Syntax Caches
 
-    /// Per-line flag: `true` if the line starts inside a block comment
-    /// (`/* ... */`) or a Python triple-quoted string. Refreshed lazily over
-    /// `syntaxDirtyLines` only.
-    var blockCommentLineStarts: [Bool] = []
+    /// Dòng thứ i bắt đầu ở trạng thái nào: giữa một chú thích, một chuỗi nhiều dòng…
+    var lineStates: [LineState] = []
 
-    /// Per-line flag: `true` if the line starts inside a fenced code block (markdown).
-    var codeBlockLineStarts: [Bool] = []
+    /// Vùng tìm khi bật "In Selection". Tự co giãn theo mỗi lần sửa văn bản.
+    var searchScope: NSRange?
 
     /// The window of lines whose cached multi-line state may be wrong.
     ///

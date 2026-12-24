@@ -75,7 +75,13 @@ class StatusBarView: NSView {
             let col = cursorPos - doc.lineStartOffsets[lineIdx] + 1
             let totalLines = doc.lineStartOffsets.count
             let totalChars = text.length
-            label.stringValue = "Ln \(line), Col \(col)    |    \(totalLines) lines, \(totalChars) chars"
+            var parts = ["Ln \(line), Col \(col)"]
+            let selected = textView.selectedRanges.reduce(0) { $0 + $1.rangeValue.length }
+            if selected > 0 { parts.append("Sel \(selected)") }
+            parts.append("\(totalLines) lines, \(totalChars) chars")
+            parts.append(doc.encoding.displayName + (doc.hasBOM ? " BOM" : ""))
+            parts.append(doc.lineEnding.displayName)
+            label.stringValue = parts.joined(separator: "    |    ")
         } else {
             label.stringValue = ""
         }

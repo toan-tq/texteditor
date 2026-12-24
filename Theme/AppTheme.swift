@@ -29,6 +29,8 @@ struct AppTheme {
     static let statusBg        = NSColor(red: 236/255.0, green: 236/255.0, blue: 236/255.0, alpha: 1)
     static let findHighlightBg = NSColor(red: 255/255.0, green: 235/255.0, blue: 120/255.0, alpha: 1)
     static let findCurrentBg   = NSColor(red: 255/255.0, green: 165/255.0, blue: 0/255.0, alpha: 1)
+    static let markColor       = NSColor(red: 120/255.0, green: 160/255.0, blue: 210/255.0, alpha: 1)
+    static let bracketBg       = NSColor(red: 190/255.0, green: 215/255.0, blue: 190/255.0, alpha: 1)
     static let bookmarkBg      = NSColor(red: 180/255.0, green: 220/255.0, blue: 255/255.0, alpha: 1)
 
     // MARK: - Fonts

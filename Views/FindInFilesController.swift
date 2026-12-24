@@ -11,13 +11,14 @@ struct FindInFilesOptions {
     var wholeWord: Bool = false
     var useRegex: Bool = false
     var lookInSubfolders: Bool = true
+    var includeHidden: Bool = false
 }
 
-class FindInFilesController: NSWindowController, NSTextFieldDelegate {
+class FindInFilesController: NSWindowController, NSComboBoxDelegate {
     weak var delegate: FindInFilesDelegate?
 
-    private let findField = NSTextField()
-    private let replaceField = NSTextField()
+    private let findField = NSComboBox()
+    private let replaceField = NSComboBox()
     private let fileTypesField = NSTextField()
     private let excludeScrollView = NSScrollView()
     private let excludeField = NSTextView()
@@ -34,6 +35,8 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
     private let wholeWordButton = NSButton(checkboxWithTitle: "Match Whole Word", target: nil, action: nil)
     private let regexButton = NSButton(checkboxWithTitle: "Use Regular Expressions", target: nil, action: nil)
     private let subfoldersButton = NSButton(checkboxWithTitle: "Look in Subfolders", target: nil, action: nil)
+
+    private let hiddenButton = NSButton(checkboxWithTitle: "Hidden Files", target: nil, action: nil)
 
     private let findAllButton = NSButton(title: "Find All", target: nil, action: nil)
     private let replaceAllButton = NSButton(title: "Replace All", target: nil, action: nil)
@@ -114,6 +117,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
         // Configure replace field
         replaceField.font = AppTheme.monoFont(size: AppTheme.fontSize)
         replaceField.placeholderString = "Replacement text"
+        replaceField.delegate = self
         replaceField.translatesAutoresizingMaskIntoConstraints = false
 
         // File types field
@@ -137,14 +141,15 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
         excludeField.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         excludeField.textContainer?.widthTracksTextView = true
         excludeScrollView.documentView = excludeField
-        // Set default exclude to C++/Qt preset
-        excludeField.string = presets[0].patterns.joined(separator: "\n")
+        // Mặc định không loại trừ gì: kết quả thiếu mà không báo còn tệ hơn tìm chậm.
+        excludePresetCombo.selectItem(withTitle: "None")
 
         // Folder combo
         folderCombo.isEditable = true
         folderCombo.font = AppTheme.monoFont(size: AppTheme.fontSize)
         folderCombo.translatesAutoresizingMaskIntoConstraints = false
         folderCombo.completes = true
+        folderCombo.delegate = self
 
         // Browse button
         browseButton.target = self
@@ -207,7 +212,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
         buttonStack.translatesAutoresizingMaskIntoConstraints = false
 
         // Options row: 2x2 grid
-        let optLeftCol = NSStackView(views: [matchCaseButton, regexButton])
+        let optLeftCol = NSStackView(views: [matchCaseButton, regexButton, hiddenButton])
         optLeftCol.orientation = .vertical
         optLeftCol.alignment = .leading
         optLeftCol.spacing = 4
@@ -222,6 +227,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
         let optionsRow = NSStackView(views: [optLeftCol, optRightCol])
         optionsRow.orientation = .horizontal
         optionsRow.spacing = 16
+        optionsRow.alignment = .top
         optionsRow.translatesAutoresizingMaskIntoConstraints = false
 
         // Add subviews
@@ -340,7 +346,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
             }
 
             // Escape -> close
-            if event.keyCode == KeyCode.escape {
+            if event.keyCode == KeyCode.escape, !self.isListOpen {
                 self.closeClicked()
                 return nil
             }
@@ -353,6 +359,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
 
     func showPanel(relativeTo parentWindow: NSWindow, currentFilePath: String?, selectedText: String?) {
         guard let panel = self.window else { return }
+        reloadHistory()
 
         // Pre-fill folder from current file path
         if let path = currentFilePath {
@@ -423,11 +430,26 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
             matchCase: matchCaseButton.state == .on,
             wholeWord: wholeWordButton.state == .on,
             useRegex: regexButton.state == .on,
-            lookInSubfolders: subfoldersButton.state == .on
+            lookInSubfolders: subfoldersButton.state == .on,
+            includeHidden: hiddenButton.state == .on
         )
     }
 
     // MARK: - Actions
+
+    private func reloadHistory() {
+        for (field, kind) in [(findField, EditorSettings.History.find), (replaceField, .replace)] {
+            field.removeAllItems()
+            field.addItems(withObjectValues: EditorSettings.history(kind))
+        }
+    }
+
+    /// Đang mở danh sách từ khoá thì Enter là chọn một mục, không phải bắt đầu tìm.
+    private var isListOpen = false
+    func comboBoxWillPopUp(_ notification: Notification) { isListOpen = true }
+    func comboBoxWillDismiss(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.isListOpen = false }
+    }
 
     private func addToFolderHistory(_ folder: String) {
         if !dirHistory.contains(folder) {
@@ -438,7 +460,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
     }
 
     @objc private func findAllClicked() {
-        let needle = findField.stringValue.trimmingCharacters(in: .whitespaces)
+        let needle = findField.stringValue      // dấu cách ở đầu/cuối là một phần của từ khoá
         let folder = folderCombo.stringValue.trimmingCharacters(in: .whitespaces)
         let types = fileTypesField.stringValue.trimmingCharacters(in: .whitespaces)
         let excludeStr = excludeField.string.trimmingCharacters(in: .whitespaces)
@@ -447,6 +469,8 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
         guard !needle.isEmpty, !folder.isEmpty else { return }
 
         addToFolderHistory(folder)
+        EditorSettings.remember(needle, in: .find)
+        reloadHistory()
 
         delegate?.findInFiles(self, searchFor: needle, replaceWith: nil,
                               inFolder: folder, fileTypes: types, exclude: excludeStr,
@@ -454,7 +478,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
     }
 
     @objc private func replaceAllClicked() {
-        let needle = findField.stringValue.trimmingCharacters(in: .whitespaces)
+        let needle = findField.stringValue      // dấu cách ở đầu/cuối là một phần của từ khoá
         let replacement = replaceField.stringValue
         let folder = folderCombo.stringValue.trimmingCharacters(in: .whitespaces)
         let types = fileTypesField.stringValue.trimmingCharacters(in: .whitespaces)
@@ -464,6 +488,9 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
         guard !needle.isEmpty, !folder.isEmpty else { return }
 
         addToFolderHistory(folder)
+        EditorSettings.remember(needle, in: .find)
+        EditorSettings.remember(replacement, in: .replace)
+        reloadHistory()
 
         delegate?.findInFiles(self, searchFor: needle, replaceWith: replacement,
                               inFolder: folder, fileTypes: types, exclude: excludeStr,
@@ -478,7 +505,7 @@ class FindInFilesController: NSWindowController, NSTextFieldDelegate {
 
     // Enter in the Find field runs the search; Enter anywhere else does nothing.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.insertNewline(_:)), control === findField {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)), control === findField, !isListOpen {
             findAllClicked()
             return true
         }

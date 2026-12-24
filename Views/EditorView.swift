@@ -1,6 +1,6 @@
 import AppKit
 
-class EditorView: NSTextView {
+class EditorView: ColumnTextView {
     weak var statusUpdateDelegate: StatusBarView?
     var tabDocument: TabDocument?
 
@@ -33,6 +33,9 @@ class EditorView: NSTextView {
         isAutomaticTextReplacementEnabled = false
         isAutomaticSpellingCorrectionEnabled = false
         isAutomaticTextCompletionEnabled = false
+        // Cắt/dán "thông minh" tự thêm bớt dấu cách, gợi ý chữ mờ chen vào lúc gõ.
+        smartInsertDeleteEnabled = false
+        if #available(macOS 14.0, *) { inlinePredictionType = .no }
 
         NotificationCenter.default.addObserver(self, selector: #selector(selectionDidChange(_:)),
                                                name: NSTextView.didChangeSelectionNotification, object: self)
@@ -50,7 +53,7 @@ class EditorView: NSTextView {
 
         let paragraphStyle = NSMutableParagraphStyle()
         let charWidth = ("m" as NSString).size(withAttributes: [.font: newFont]).width
-        paragraphStyle.defaultTabInterval = charWidth * 4
+        paragraphStyle.defaultTabInterval = charWidth * CGFloat(EditorSettings.tabWidth)
         paragraphStyle.tabStops = []
         defaultParagraphStyle = paragraphStyle
 
@@ -71,6 +74,13 @@ class EditorView: NSTextView {
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        drawCurrentLine()
+        drawMatchingBrackets()
+        drawExtraCarets()
+        drawMarks()
+    }
+
+    private func drawCurrentLine() {
         guard let layoutManager = layoutManager, let textContainer = textContainer else { return }
 
         let cursorPos = selectedRange().location
@@ -93,24 +103,140 @@ class EditorView: NSTextView {
     override func insertNewline(_ sender: Any?) {
         let text = string as NSString
         let cursorPos = selectedRange().location
-        guard cursorPos <= text.length else {
+        guard cursorPos <= text.length, columnRanges == nil else {
             super.insertNewline(sender)
             return
         }
-        let lineRange = text.lineRange(for: NSRange(location: cursorPos, length: 0))
-        let lineText = text.substring(with: lineRange)
-
-        var indent = ""
-        for ch in lineText {
-            if ch == " " || ch == "\t" {
-                indent.append(ch)
-            } else {
-                break
-            }
-        }
+        // Chỉ chép phần thụt lề nằm TRƯỚC con trỏ.
+        let lineStart = text.lineRange(for: NSRange(location: cursorPos, length: 0)).location
+        var end = lineStart
+        while end < cursorPos, text.character(at: end) == 0x20 || text.character(at: end) == 0x09 { end += 1 }
+        let indent = text.substring(with: NSRange(location: lineStart, length: end - lineStart))
         insertText("\n" + indent, replacementRange: selectedRange())
     }
 
+    // MARK: - Phím Tab, Home, End, Esc
+
+    override func insertTab(_ sender: Any?) {
+        if (string as NSString).substring(with: selectedRange()).contains("\n") {
+            indentLines(sender)
+        } else if EditorSettings.insertsSpaces, columnRanges == nil {
+            // Thêm vừa đủ dấu cách để tới nấc thụt lề kế tiếp.
+            let caret = selectedRange().location
+            let column = caret - (string as NSString).lineRange(for: NSRange(location: caret, length: 0)).location
+            let count = EditorSettings.tabWidth - column % EditorSettings.tabWidth
+            insertText(String(repeating: " ", count: count), replacementRange: selectedRange())
+        } else {
+            super.insertTab(sender)
+        }
+    }
+
+    override func insertBacktab(_ sender: Any?) { unindentLines(sender) }
+
+    override func cancelOperation(_ sender: Any?) {
+        if columnRanges != nil {
+            setSelectedRange(NSRange(location: selectedRange().location, length: 0))
+            return
+        }
+        nextResponder?.tryToPerform(#selector(EditorTabViewController.clearFindHighlight(_:)), with: sender)
+    }
+
+    /// macOS mặc định chỉ cuộn màn hình khi bấm Home/End, con trỏ đứng yên.
+    override func keyDown(with event: NSEvent) {
+        // Đang gõ dở một chữ tiếng Việt thì để bộ gõ xử lý.
+        guard !hasMarkedText() else { return super.keyDown(with: event) }
+        let flags = event.modifierFlags.intersection([.command, .option, .control])
+        let extend = event.modifierFlags.contains(.shift)
+        switch (event.keyCode, flags) {
+        case (KeyCode.home, []): moveToStartOfText(extend: extend)
+        case (KeyCode.end, []): extend ? moveToEndOfLineAndModifySelection(nil) : moveToEndOfLine(nil)
+        case (KeyCode.home, .command): extend ? moveToBeginningOfDocumentAndModifySelection(nil) : moveToBeginningOfDocument(nil)
+        case (KeyCode.end, .command): extend ? moveToEndOfDocumentAndModifySelection(nil) : moveToEndOfDocument(nil)
+        default: super.keyDown(with: event)
+        }
+    }
+
+    /// Lệnh "Home or Start of Text" của EmEditor: về chữ đầu tiên của dòng; đang ở đó
+    /// rồi thì về đầu dòng. "Dòng" là dòng trên màn hình, nên đúng cả với dòng dài đang
+    /// bị Word Wrap ngắt ra.
+    private func moveToStartOfText(extend: Bool) {
+        let text = string as NSString
+        let before = selectedRange()
+        moveToBeginningOfLine(nil)
+        let lineStart = selectedRange().location
+        var firstText = lineStart
+        while firstText < text.length, text.character(at: firstText) == 0x20 || text.character(at: firstText) == 0x09 { firstText += 1 }
+        let target = before.location == firstText ? lineStart : firstText
+        let anchor = extend ? NSMaxRange(before) : target
+        // `.downstream`: chỗ ngắt dòng vừa là cuối dòng trên vừa là đầu dòng dưới; ta cần dòng dưới.
+        setSelectedRange(NSRange(location: min(target, anchor), length: abs(anchor - target)),
+                         affinity: .downstream, stillSelecting: false)
+        scrollRangeToVisible(NSRange(location: target, length: 0))
+    }
+
+    /// Khi chỉ dàn trang phần đang nhìn thấy (xem `chooseLayoutMode`), TextKit bỏ qua dòng đầu
+    /// file cho tới lần dò toạ độ đầu tiên. Lúc đó mọi dòng bị đẩy xuống một dòng, làm cú nhấp
+    /// chuột hoặc phím mũi tên rơi vào dòng bên cạnh. Dàn trang sẵn dòng đầu thì không còn dịch.
+    override func viewWillDraw() {
+        if let storage = textStorage, storage.length > 0 {
+            layoutManager?.ensureLayout(forCharacterRange: NSRange(location: 0, length: 1))
+        }
+        colorVisibleText()
+        super.viewWillDraw()
+    }
+
+    /// Khi cuộn, macOS có thể dùng lại phần đã vẽ sẵn ngoài màn hình mà không gọi `viewWillDraw`.
+    /// Phải chờ sang nhịp sau vì thông báo này có thể tới giữa lúc văn bản đang được sửa.
+    @objc private func didScroll(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.colorVisibleText() }
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        guard let clipView = superview as? NSClipView else { return }
+        clipView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(didScroll(_:)),
+                                               name: NSView.boundsDidChangeNotification, object: clipView)
+    }
+
+    /// Tô màu phần đang nhìn thấy, nếu chưa tô.
+    func colorVisibleText() {
+        guard let layoutManager = layoutManager, let container = textContainer, let storage = textStorage,
+              let highlighter = storage.delegate as? SyntaxHighlighter, storage.length > 0 else { return }
+        let rect = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+        let glyphs = layoutManager.glyphRange(forBoundingRect: rect, in: container)
+        highlighter.colorIfNeeded(layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil), in: storage)
+    }
+
+    /// Nhấp đúp vào `obj.field` chỉ chọn `field`. macOS coi dấu chấm nằm giữa hai chữ là
+    /// một phần của từ; ở đây chỉ giữ cách đó cho số như `3.14`.
+    override func selectionRange(forProposedRange proposed: NSRange, granularity: NSSelectionGranularity) -> NSRange {
+        let word = super.selectionRange(forProposedRange: proposed, granularity: granularity)
+        guard granularity == .selectByWord, word.length > 1 else { return word }
+        let text = string as NSString
+        func isDigit(_ i: Int) -> Bool { i >= 0 && i < text.length && (0x30...0x39).contains(text.character(at: i)) }
+        func isSeparator(_ i: Int) -> Bool { text.character(at: i) == 0x2E && !(isDigit(i - 1) && isDigit(i + 1)) }
+
+        var start = min(max(proposed.location, word.location), NSMaxRange(word) - 1)
+        var end = max(start + 1, min(NSMaxRange(proposed), NSMaxRange(word)))
+        if isSeparator(start), proposed.length == 0 { return NSRange(location: start, length: 1) }
+        while start > word.location, !isSeparator(start - 1) { start -= 1 }
+        while end < NSMaxRange(word), !isSeparator(end) { end += 1 }
+        return NSRange(location: start, length: end - start)
+    }
+
+    // MARK: - Kéo-thả
+
+    /// Thả file vào vùng soạn thảo = mở file, không phải chèn đường dẫn.
+    var onFilesDropped: (([URL]) -> Void)?
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let files = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !files.isEmpty else { return super.performDragOperation(sender) }
+        onFilesDropped?(files)
+        return true
+    }
 
     // MARK: - Word wrap
 
@@ -118,10 +244,14 @@ class EditorView: NSTextView {
         didSet {
             guard let scrollView = enclosingScrollView else { return }
             if wordWrapEnabled {
-                textContainer?.widthTracksTextView = true
-                textContainer?.size = NSSize(width: scrollView.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
                 isHorizontallyResizable = false
                 scrollView.hasHorizontalScroller = false
+                textContainer?.widthTracksTextView = true
+                // Lúc tắt wrap khung chữ đã giãn theo dòng dài nhất; phải thu nó về
+                // bề rộng vùng nhìn thì chữ mới ngắt dòng lại.
+                let clip = scrollView.contentView
+                let width = clip.bounds.width - clip.contentInsets.left - clip.contentInsets.right
+                setFrameSize(NSSize(width: width, height: frame.height))
             } else {
                 textContainer?.widthTracksTextView = false
                 textContainer?.size = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -134,7 +264,8 @@ class EditorView: NSTextView {
     }
 
     @objc private func selectionDidChange(_ notification: Notification) {
-        statusUpdateDelegate?.updateFromTextView(self)
+        // Tab nền không nằm trong cửa sổ; nó không được ghi vào thanh trạng thái.
+        if window != nil { statusUpdateDelegate?.updateFromTextView(self) }
         needsDisplay = true
         enclosingScrollView?.verticalRulerView?.needsDisplay = true
     }
@@ -167,6 +298,7 @@ class EditorView: NSTextView {
 
     override func didChangeText() {
         super.didChangeText()
+        tabDocument?.version += 1
         markDirty()
     }
 

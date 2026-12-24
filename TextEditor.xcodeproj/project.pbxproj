@@ -15,13 +15,17 @@
 		AA000006 /* EditorTabViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100006 /* EditorTabViewController.swift */; };
 		AA000007 /* TabBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100007 /* TabBarView.swift */; };
 		AA000008 /* EditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100008 /* EditorView.swift */; };
+		AAF00001 /* EditorCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10001 /* EditorCommands.swift */; };
 		AA000009 /* LineNumberRulerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100009 /* LineNumberRulerView.swift */; };
 		AA000010 /* StatusBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100010 /* StatusBarView.swift */; };
+		AAF00005 /* EditorDecorations.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10005 /* EditorDecorations.swift */; };
+		AAF00004 /* ColumnTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10004 /* ColumnTextView.swift */; };
 		AA000011 /* FindPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100011 /* FindPanelController.swift */; };
 		AA000012 /* FindInFilesController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100012 /* FindInFilesController.swift */; };
 		AA000013 /* DirSearchResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100013 /* DirSearchResultsView.swift */; };
 		AA000014 /* SyntaxHighlighter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100014 /* SyntaxHighlighter.swift */; };
 		AA000015 /* MarkdownHighlighter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100015 /* MarkdownHighlighter.swift */; };
+		AAF00003 /* LineScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10003 /* LineScanner.swift */; };
 		AA000016 /* FileService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100016 /* FileService.swift */; };
 		AA000027 /* FileSearchService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100034 /* FileSearchService.swift */; };
 		AA000029 /* FileChangeBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100036 /* FileChangeBanner.swift */; };
@@ -31,6 +35,7 @@
 		AA000019 /* AppTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100019 /* AppTheme.swift */; };
 		AA000024 /* ConcurrencyHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100031 /* ConcurrencyHelpers.swift */; };
 		AA000025 /* StringLineHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100032 /* StringLineHelpers.swift */; };
+		AAF00002 /* EditorSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10002 /* EditorSettings.swift */; };
 		AA000026 /* NSTextStorageExtensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100033 /* NSTextStorageExtensions.swift */; };
 
 		AA000023 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA100028 /* Assets.xcassets */; };
@@ -45,13 +50,17 @@
 		AA100006 /* EditorTabViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorTabViewController.swift; sourceTree = "<group>"; };
 		AA100007 /* TabBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabBarView.swift; sourceTree = "<group>"; };
 		AA100008 /* EditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorView.swift; sourceTree = "<group>"; };
+		AAF10001 /* EditorCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorCommands.swift; sourceTree = "<group>"; };
 		AA100009 /* LineNumberRulerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LineNumberRulerView.swift; sourceTree = "<group>"; };
 		AA100010 /* StatusBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarView.swift; sourceTree = "<group>"; };
+		AAF10005 /* EditorDecorations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorDecorations.swift; sourceTree = "<group>"; };
+		AAF10004 /* ColumnTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColumnTextView.swift; sourceTree = "<group>"; };
 		AA100011 /* FindPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindPanelController.swift; sourceTree = "<group>"; };
 		AA100012 /* FindInFilesController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindInFilesController.swift; sourceTree = "<group>"; };
 		AA100013 /* DirSearchResultsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirSearchResultsView.swift; sourceTree = "<group>"; };
 		AA100014 /* SyntaxHighlighter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyntaxHighlighter.swift; sourceTree = "<group>"; };
 		AA100015 /* MarkdownHighlighter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownHighlighter.swift; sourceTree = "<group>"; };
+		AAF10003 /* LineScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LineScanner.swift; sourceTree = "<group>"; };
 		AA100016 /* FileService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileService.swift; sourceTree = "<group>"; };
 		AA100034 /* FileSearchService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileSearchService.swift; sourceTree = "<group>"; };
 		AA100036 /* FileChangeBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileChangeBanner.swift; sourceTree = "<group>"; };
@@ -61,6 +70,7 @@
 		AA100019 /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTheme.swift; sourceTree = "<group>"; };
 		AA100031 /* ConcurrencyHelpers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConcurrencyHelpers.swift; sourceTree = "<group>"; };
 		AA100032 /* StringLineHelpers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StringLineHelpers.swift; sourceTree = "<group>"; };
+		AAF10002 /* EditorSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorSettings.swift; sourceTree = "<group>"; };
 		AA100033 /* NSTextStorageExtensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NSTextStorageExtensions.swift; sourceTree = "<group>"; };
 
 		AA100028 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -128,8 +138,11 @@
 				AA100006 /* EditorTabViewController.swift */,
 				AA100007 /* TabBarView.swift */,
 				AA100008 /* EditorView.swift */,
+				AAF10001 /* EditorCommands.swift */,
 				AA100009 /* LineNumberRulerView.swift */,
 				AA100010 /* StatusBarView.swift */,
+				AAF10005 /* EditorDecorations.swift */,
+				AAF10004 /* ColumnTextView.swift */,
 				AA100036 /* FileChangeBanner.swift */,
 				AA100011 /* FindPanelController.swift */,
 				AA100012 /* FindInFilesController.swift */,
@@ -143,6 +156,7 @@
 			children = (
 				AA100014 /* SyntaxHighlighter.swift */,
 				AA100015 /* MarkdownHighlighter.swift */,
+				AAF10003 /* LineScanner.swift */,
 			);
 			path = Syntax;
 			sourceTree = "<group>";
@@ -172,6 +186,7 @@
 			children = (
 				AA100031 /* ConcurrencyHelpers.swift */,
 				AA100032 /* StringLineHelpers.swift */,
+				AAF10002 /* EditorSettings.swift */,
 				AA100033 /* NSTextStorageExtensions.swift */,
 			);
 			path = Utilities;
@@ -262,13 +277,17 @@
 				AA000006 /* EditorTabViewController.swift in Sources */,
 				AA000007 /* TabBarView.swift in Sources */,
 				AA000008 /* EditorView.swift in Sources */,
+				AAF00001 /* EditorCommands.swift in Sources */,
 				AA000009 /* LineNumberRulerView.swift in Sources */,
 				AA000010 /* StatusBarView.swift in Sources */,
+				AAF00005 /* EditorDecorations.swift in Sources */,
+				AAF00004 /* ColumnTextView.swift in Sources */,
 				AA000011 /* FindPanelController.swift in Sources */,
 				AA000012 /* FindInFilesController.swift in Sources */,
 				AA000013 /* DirSearchResultsView.swift in Sources */,
 				AA000014 /* SyntaxHighlighter.swift in Sources */,
 				AA000015 /* MarkdownHighlighter.swift in Sources */,
+				AAF00003 /* LineScanner.swift in Sources */,
 				AA000016 /* FileService.swift in Sources */,
 				AA000027 /* FileSearchService.swift in Sources */,
 				AA000029 /* FileChangeBanner.swift in Sources */,
@@ -278,6 +297,7 @@
 				AA000019 /* AppTheme.swift in Sources */,
 				AA000024 /* ConcurrencyHelpers.swift in Sources */,
 				AA000025 /* StringLineHelpers.swift in Sources */,
+				AAF00002 /* EditorSettings.swift in Sources */,
 				AA000026 /* NSTextStorageExtensions.swift in Sources */,
 
 			);

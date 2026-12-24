@@ -26,6 +26,10 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     private var findPanelController: FindPanelController?
     private var findMatches: [(location: Int, length: Int)] = []
     private var findMatchIndex: Int = -1
+    /// Vùng mà lệnh tìm chọn gần nhất, để phân biệt với vùng do người dùng chọn.
+    private var selectedMatch: NSRange?
+    /// Văn bản đã đổi sau lần quét gần nhất nên các vị trí trong `findMatches` không còn đúng.
+    private var findMatchesAreStale = false
     private var lastFindNeedle: String = ""
     private var lastFindOptions: FindOptions = FindOptions()
     private var findUpdateWorkItem: DispatchWorkItem?
@@ -46,6 +50,8 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     /// clearing it costs as much as clearing everything.
     private var findCurrentHighlightedRange: NSRange?
 
+    private var closedFiles: [URL] = []
+
     // MARK: - Find in Files state
 
     private var findInFilesController: FindInFilesController?
@@ -54,6 +60,8 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     /// Bumped per run so a late callback from a superseded search can't write
     /// to the pane — including hiding the Stop button of the run that replaced it.
     private var dirSearchGeneration = 0
+    private var dirSearchNeedle = ""
+    private var dirSearchOptions = FindOptions()
     private var dirHistory: [String] = PersistenceService.shared.loadDirHistory()
 
     // MARK: - Convenience accessors
@@ -203,11 +211,6 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         tabBar.addTab(TabBarView.Tab(title: doc.displayName, isDirty: false, tooltip: doc.tooltipText))
         activateTab(at: tabs.count - 1)
         updateAllTabTitles()
-
-        if let url = fileURL {
-            NSDocumentController.shared.noteNewRecentDocumentURL(url)
-            PersistenceService.shared.addRecentFile(url.path)
-        }
     }
 
     // MARK: - Tab restoration (crash recovery)
@@ -226,6 +229,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         editorView.tabDocument = doc
         editorView.statusUpdateDelegate = statusBar
         editorView.string = content  // delegate rebuilds the line index + syntax caches
+        Self.chooseLayoutMode(for: editorView, doc)
 
         if let url = originalURL, FileManager.default.fileExists(atPath: url.path) {
             // Use FileService.readFile so we get the same LF normalization +
@@ -254,6 +258,25 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         updateAllTabTitles()
     }
 
+    /// Các tab chưa lưu, cho CrashRecoveryService. Chạy trên luồng chính.
+    func dirtySnapshots() -> [CrashRecoveryService.TabSnapshot] {
+        tabs.enumerated().compactMap { order, tab in
+            let doc = tab.document
+            guard doc.isDirty, !doc.isLoading else { return nil }
+            return .init(id: doc.backupID, version: doc.version,
+                         backup: .init(order: order, path: doc.fileURL?.path, content: tab.editorView.string))
+        }
+    }
+
+    /// Chỉ dàn trang phần đang nhìn thấy, để nhảy tới cuối file lớn không phải chờ dàn
+    /// trang mọi dòng phía trên. Riêng file có dòng cực dài (JSON, JS nén) thì cách đó
+    /// lại chậm hơn, nên giữ cách mặc định.
+    private static func chooseLayoutMode(for editor: EditorView, _ doc: TabDocument) {
+        let starts = doc.lineStartOffsets + [(editor.string as NSString).length]
+        let longest = zip(starts.dropFirst(), starts).lazy.map(-).max() ?? 0
+        editor.layoutManager?.allowsNonContiguousLayout = longest < 50_000
+    }
+
     // MARK: - Tab closing
 
     /// Removes a single tab at `index` without adjusting active tab or tab bar selection.
@@ -263,7 +286,10 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         guard tabs.indices.contains(index) else { return false }
         let doc = tabs[index].document
         if doc.isDirty && !confirmDiscard(for: doc) { return false }
-        if let url = doc.fileURL { FileWatchService.shared.unwatch(url) }
+        if let url = doc.fileURL {
+            FileWatchService.shared.unwatch(url)
+            closedFiles.append(url)
+        }
         let sv = tabs[index].scrollView
         if sv.superview == editorContainer { sv.removeFromSuperview() }
         tabs.remove(at: index)
@@ -292,7 +318,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     func closeTabsToLeft(of index: Int) {
         for i in stride(from: index - 1, through: 0, by: -1) {
-            _ = removeSingleTab(at: i)
+            guard removeSingleTab(at: i) else { break }     // bấm Cancel = dừng hẳn
         }
         activateTab(at: tabBar.selectedIndex)
         updateAllTabTitles()
@@ -301,7 +327,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     func closeTabsToRight(of index: Int) {
         for i in stride(from: tabs.count - 1, through: index + 1, by: -1) {
-            _ = removeSingleTab(at: i)
+            guard removeSingleTab(at: i) else { break }
         }
         activateTab(at: tabBar.selectedIndex)
         updateAllTabTitles()
@@ -416,8 +442,9 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     // MARK: - Open or focus existing tab
 
     func openOrFocusTab(url: URL, onLoaded: (() -> Void)? = nil) {
+        let key = FileSearchService.canonicalPath(url)
         for (i, tab) in tabs.enumerated() {
-            if tab.document.fileURL == url {
+            if let open = tab.document.fileURL, FileSearchService.canonicalPath(open) == key {
                 activateTab(at: i)
                 onLoaded?()
                 return
@@ -431,8 +458,6 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                      syntaxHighlighter: tabs[activeIndex].syntaxHighlighter, url: url, completion: onLoaded)
             updateAllTabTitles()
             windowController?.updateTitle()
-            NSDocumentController.shared.noteNewRecentDocumentURL(url)
-            PersistenceService.shared.addRecentFile(url.path)
             return
         }
 
@@ -444,12 +469,17 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     private func loadFile(into doc: TabDocument, editorView: EditorView, syntaxHighlighter: SyntaxHighlighter, url: URL, completion: (() -> Void)? = nil) {
         setFileURL(url, on: doc)
         doc.language = SyntaxLanguage.detect(fileName: url.lastPathComponent)
+        // Chưa có nội dung thì chưa cho gõ và chưa cho lưu.
+        doc.isLoading = true
+        editorView.isEditable = false
 
         // Read file off main thread to avoid blocking UI on large files
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let result = try FileService.shared.readFile(at: url)
                 DispatchQueue.main.async {
+                    doc.isLoading = false
+                    editorView.isEditable = true
                     doc.savedContent = result.content
                     doc.lineEnding = result.lineEnding
                     doc.encoding = result.encoding
@@ -465,6 +495,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                     // this line meant the delegate spliced on top of an index it
                     // had already rebuilt, doubling the line count.
                     editorView.string = result.content
+                    Self.chooseLayoutMode(for: editorView, doc)
                     editorView.applyEditorFont(AppTheme.monoFont)
                     editorView.textColor = NSColor.black
                     editorView.setSelectedRange(NSRange(location: 0, length: 0))
@@ -474,20 +505,35 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                     doc.undoManager.removeAllActions()
 
                     if let ts = editorView.textStorage {
-                        syntaxHighlighter.highlightAll(in: ts)
+                        syntaxHighlighter.reset(in: ts)
                     }
+                    NSDocumentController.shared.noteNewRecentDocumentURL(url)
+                    PersistenceService.shared.addRecentFile(url.path)
                     self?.updateChangeBanner()
                     completion?()
                 }
             } catch {
                 DispatchQueue.main.async {
+                    doc.isLoading = false
+                    editorView.isEditable = true
+                    self?.releaseTab(of: doc)
                     let alert = NSAlert(error: error)
                     alert.messageText = "Failed to open file"
                     alert.runModal()
-                    completion?()
                 }
             }
         }
+    }
+
+    /// Mở file thất bại: tab không được trỏ vào file mà nó chưa đọc được, nếu
+    /// không lần Cmd+S sau sẽ ghi nội dung rỗng đè lên file đó.
+    private func releaseTab(of doc: TabDocument) {
+        guard doc.diskState == nil, let index = tabs.firstIndex(where: { $0.document === doc }) else { return }
+        setFileURL(nil, on: doc)
+        doc.language = .plain
+        if tabs.count > 1 { closeTab(at: index) }
+        updateAllTabTitles()
+        windowController?.updateTitle()
     }
 
     // MARK: - File saving
@@ -516,9 +562,11 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     private func writeFile(doc: TabDocument, to url: URL) -> Bool {
         guard let index = tabs.firstIndex(where: { $0.document === doc }) else { return false }
+        guard !doc.isLoading else { NSSound.beep(); return false }
         guard confirmOverwriteIfChangedOnDisk(doc, at: url) else { return false }
 
         let content = tabs[index].editorView.string
+        let isNewName = url != doc.fileURL
 
         // The text has characters the file's encoding can't hold (typing
         // Vietnamese into an ISO-8859-1 file, say). The error used to point at
@@ -551,19 +599,18 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             doc.externalChange = nil
             doc.acknowledgedChange = nil
             let language = SyntaxLanguage.detect(fileName: url.lastPathComponent)
-            if language != doc.language {
+            if isNewName, language != doc.language {
                 // Save As can change the language. Marking dirty only queues the
                 // multi-line rescan; nothing repaints until the next keystroke,
                 // so the colours would stay those of the old language.
                 doc.language = language
                 doc.markSyntaxDirtyAll()
                 if let textStorage = tabs[index].editorView.textStorage {
-                    tabs[index].syntaxHighlighter.highlightAll(in: textStorage)
+                    tabs[index].syntaxHighlighter.reset(in: textStorage)
                 }
             }
 
-            tabBar.updateTab(at: index,
-                             tab: TabBarView.Tab(title: doc.displayName, isDirty: false, tooltip: doc.tooltipText))
+            updateAllTabTitles()
             NSDocumentController.shared.noteNewRecentDocumentURL(url)
             PersistenceService.shared.addRecentFile(url.path)
             updateChangeBanner()
@@ -660,10 +707,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                     // would close without a prompt — losing the only copy.
                     // `restoreTab` clears it for the same reason.
                     doc.savedContent = ""
-                    tabBar.updateTab(at: index,
-                                     tab: TabBarView.Tab(title: doc.displayName,
-                                                         isDirty: true,
-                                                         tooltip: doc.tooltipText))
+                    updateAllTabTitles()
                 }
                 continue
             }
@@ -771,19 +815,36 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     /// document that exists neither on disk nor in the buffer, and stepping
     /// back into it would silently make the tab dirty against a file the user
     /// never edited.
-    private func reloadFromDisk(index: Int, announce: Bool) {
+    private func reloadFromDisk(index: Int, announce: Bool, discardingEdits: Bool = false,
+                                encoding: FileService.TextEncoding? = nil) {
         guard tabs.indices.contains(index) else { return }
         let doc = tabs[index].document
         guard let url = doc.fileURL else { return }
         let position = capturePosition(index: index)
+        let chosen = encoding ?? (doc.keepsEncoding ? doc.encoding : nil)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = try? FileService.shared.readFile(at: url)
+            var read = Result { try FileService.shared.readFile(at: url, as: chosen) }
+            // Tự nạp lại mà bảng mã đã chọn không còn đọc được file thì đoán lại từ đầu.
+            if encoding == nil, chosen != nil, case .failure = read {
+                read = Result { try FileService.shared.readFile(at: url) }
+            }
             DispatchQueue.main.async {
-                guard let self = self, let result = result else { return }
+                if encoding != nil, case .failure(let error) = read {
+                    let alert = NSAlert(error: error)
+                    alert.runModal()
+                }
+                guard let self = self, let result = try? read.get() else { return }
                 // Tabs can be closed or reordered while the read is in flight.
                 guard let index = self.tabs.firstIndex(where: { $0.document === doc }) else { return }
                 let editor = self.tabs[index].editorView
+
+                // Người dùng có thể đã gõ trong lúc file đang được đọc.
+                if doc.isDirty && !discardingEdits {
+                    doc.externalChange = .modified
+                    self.updateChangeBanner()
+                    return
+                }
 
                 // Set before the buffer: assigning `string` runs the editor's
                 // dirty check against savedContent, and the old value would
@@ -791,13 +852,16 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                 doc.savedContent = result.content
                 doc.lineEnding = result.lineEnding
                 doc.encoding = result.encoding
+                doc.keepsEncoding = result.encoding == chosen
                 doc.hasBOM = result.hasBOM
                 doc.diskState = result.diskState
                 doc.isDirty = false
                 doc.externalChange = nil
                 doc.acknowledgedChange = nil
 
+                let bookmarks = doc.bookmarks      // gán `string` bên dưới sẽ xoá tập này
                 editor.string = result.content
+                Self.chooseLayoutMode(for: editor, doc)
                 editor.applyEditorFont(AppTheme.monoFont)
                 editor.textColor = NSColor.black
                 // The tab's own manager: a background tab is not in the window,
@@ -805,10 +869,10 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                 doc.undoManager.removeAllActions()
 
                 if let ts = editor.textStorage {
-                    self.tabs[index].syntaxHighlighter.highlightAll(in: ts)
+                    self.tabs[index].syntaxHighlighter.reset(in: ts)
                 }
                 // Bookmarks are line numbers, and the file may have lost lines.
-                doc.bookmarks = doc.bookmarks.filter { $0 < doc.lineStartOffsets.count }
+                doc.bookmarks = bookmarks.filter { $0 < doc.lineStartOffsets.count }
 
                 self.restorePosition(position, index: index)
                 self.updateAllTabTitles()
@@ -853,7 +917,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                     guard let self = self,
                           let index = self.tabs.firstIndex(where: { $0.document === doc })
                     else { return }
-                    self.reloadFromDisk(index: index, announce: true)
+                    self.reloadFromDisk(index: index, announce: true, discardingEdits: true)
                 }),
                 secondary: ("Keep Mine", { [weak self] in
                     doc.externalChange = nil
@@ -901,8 +965,12 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         editorView.isSelectable = true
         editorView.allowsUndo = true
         editorView.delegate = self
+        editorView.onFilesDropped = { [weak self] urls in urls.forEach { self?.openOrFocusTab(url: $0) } }
+        editorView.layoutManager?.allowsNonContiguousLayout = true      // xem chooseLayoutMode
 
         scrollView.documentView = editorView
+
+        editorView.wordWrapEnabled = EditorSettings.wordWrap
 
         // Line number ruler — only attaches if the editor's scroll view is set up.
         if let rulerView = LineNumberRulerView(textView: editorView) {
@@ -917,11 +985,9 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     // MARK: - Notifications
 
     @objc private func editorDidChange(_ notification: Notification) {
-        guard let editor = notification.object as? EditorView else { return }
-        guard let index = tabs.firstIndex(where: { $0.editorView === editor }) else { return }
-        let doc = tabs[index].document
-        tabBar.updateTab(at: index,
-                         tab: TabBarView.Tab(title: doc.displayName, isDirty: doc.isDirty, tooltip: doc.tooltipText))
+        guard let editor = notification.object as? EditorView,
+              tabs.contains(where: { $0.editorView === editor }) else { return }
+        updateAllTabTitles()
         windowController?.updateTitle()
     }
 
@@ -953,7 +1019,12 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     // DirSearchResultsDelegate
     func dirSearchResults(_ view: DirSearchResultsView, didSelectResult result: DirSearchResult) {
         openOrFocusTab(url: result.fileURL) { [weak self] in
-            self?.activeEditor?.scrollToLine(result.lineNumber)
+            guard let self = self else { return }
+            self.activeEditor?.scrollToLine(result.lineNumber)
+            // Chọn luôn chỗ khớp đầu tiên của dòng; Cmd+G đi tiếp với cùng từ khoá.
+            self.runFind(needle: self.dirSearchNeedle, options: self.dirSearchOptions) { [weak self] in
+                self?.stepFromCaret(forward: true, wrap: false, includingSelection: true)
+            }
         }
     }
 
@@ -1085,6 +1156,15 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     /// their own when the file changes; this is the manual door for a tab with
     /// unsaved edits, so it asks first.
     @objc func revertToSaved(_ sender: Any?) {
+        reloadActiveFile(encoding: nil)
+    }
+
+    /// Đọc lại file theo bảng mã người dùng chọn, dùng khi chữ hiện sai.
+    @objc func reopenWithEncoding(_ sender: NSMenuItem) {
+        reloadActiveFile(encoding: FileService.TextEncoding.all[sender.tag])
+    }
+
+    private func reloadActiveFile(encoding: FileService.TextEncoding?) {
         guard let doc = activeDocument, doc.fileURL != nil else { return }
 
         if doc.isDirty {
@@ -1097,7 +1177,44 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
 
-        reloadFromDisk(index: activeIndex, announce: true)
+        reloadFromDisk(index: activeIndex, announce: true, discardingEdits: true, encoding: encoding)
+    }
+
+    // MARK: - Lưu với bảng mã hoặc kiểu xuống dòng khác
+
+    @objc func saveWithEncoding(_ sender: NSMenuItem) {
+        let choice = FileService.TextEncoding.saveChoices[sender.tag]
+        if activeDocument?.encoding == .windows1258, choice.encoding != .windows1258 { joinToneMarks() }
+        saveActiveFile { doc in
+            (doc.encoding, doc.hasBOM, doc.keepsEncoding) = (choice.encoding, choice.hasBOM, true)
+        }
+    }
+
+    /// Windows-1258 viết dấu thanh rời khỏi chữ. Sang bảng mã khác thì ghép lại thành một ký tự, nếu
+    /// không các chương trình khác sẽ không tìm thấy chữ gõ từ bàn phím.
+    private func joinToneMarks() {
+        guard let doc = activeDocument, let editor = activeEditor else { return }
+        let old = editor.string as NSString
+        let joined = editor.string.precomposedStringWithCanonicalMapping
+        guard joined.utf16.count != old.length else { return }
+        let beforeCaret = old.substring(to: editor.selectedRange().location)
+        let bookmarks = doc.bookmarks       // thay cả văn bản làm mất bookmark
+        editor.insertText(joined, replacementRange: NSRange(location: 0, length: old.length))
+        editor.setSelectedRange(NSRange(location: beforeCaret.precomposedStringWithCanonicalMapping.utf16.count, length: 0))
+        doc.bookmarks = bookmarks
+    }
+
+    @objc func saveWithLineEnding(_ sender: NSMenuItem) {
+        saveActiveFile { $0.lineEnding = FileService.LineEnding.all[sender.tag] }
+    }
+
+    /// Đổi cách ghi rồi lưu ngay. Lưu không được, hoặc người dùng bấm Cancel, thì trả lại như cũ.
+    private func saveActiveFile(changing change: (TabDocument) -> Void) {
+        guard let doc = activeDocument, let editor = activeEditor else { return }
+        let old = (doc.encoding, doc.hasBOM, doc.lineEnding, doc.keepsEncoding)
+        change(doc)
+        if !saveDocumentInternal(doc) { (doc.encoding, doc.hasBOM, doc.lineEnding, doc.keepsEncoding) = old }
+        statusBar.updateFromTextView(editor)
     }
 
     // MARK: - Search (custom Find/Replace panel)
@@ -1136,6 +1253,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     private func presentFindPanel(withReplace: Bool) {
         if let existing = findPanelController, let win = existing.window, win.isVisible {
+            existing.resetForNewSearch()
             existing.setReplaceVisible(withReplace)
             if let sel = activeEditor?.selectedText(), !sel.contains("\n") {
                 existing.prefillWithSelection(sel)
@@ -1144,8 +1262,11 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             return
         }
 
-        let panel = FindPanelController(withReplace: withReplace)
+        // Dùng lại khung cũ để giữ từ khoá, chuỗi thay thế và các tuỳ chọn.
+        let panel = findPanelController ?? FindPanelController(withReplace: withReplace)
         panel.delegate = self
+        panel.resetForNewSearch()
+        panel.setReplaceVisible(withReplace)
         findPanelController = panel
 
         if let sel = activeEditor?.selectedText(), !sel.contains("\n") {
@@ -1191,6 +1312,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     }
 
     func findPanel(_ panel: FindPanelController, searchTextChanged needle: String, options: FindOptions) {
+        refreshSearchScope(options)
         runFind(needle: needle, options: options) { [weak self] in
             guard let self = self, !self.findMatches.isEmpty else { return }
             self.jumpToNearestMatch()
@@ -1212,6 +1334,36 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     /// needle with no match left in the document still yields the runloop.
     private static let findScanWindow = 1 << 20
 
+    /// "In Selection": tìm trong vùng người dùng chọn. Nhảy tới một chỗ khớp làm vùng chọn đổi
+    /// theo, nên vùng ban đầu được nhớ trong `searchScope`. Trả về `true` nếu vùng tìm vừa đổi.
+    @discardableResult
+    private func refreshSearchScope(_ options: FindOptions) -> Bool {
+        guard let doc = activeDocument, let editor = activeEditor else { return false }
+        let old = doc.searchScope
+        let selection = editor.selectedRange()
+        if !options.inSelection {
+            doc.searchScope = nil
+        } else if selection.length > 0, selection != selectedMatch {
+            doc.searchScope = selection
+        }
+        return doc.searchScope != old
+    }
+
+    private func searchRange(_ options: FindOptions) -> NSRange {
+        let whole = NSRange(location: 0, length: activeEditor?.textStorage?.length ?? 0)
+        guard options.inSelection else { return whole }
+        return activeDocument?.searchScope.map { NSIntersectionRange($0, whole) } ?? NSRange()
+    }
+
+    /// Danh sách chỗ khớp đang có không còn dùng được: đổi từ khoá, tuỳ chọn, vùng tìm, hoặc
+    /// văn bản đã sửa.
+    private func needsNewScan(_ needle: String, _ options: FindOptions) -> Bool {
+        var old = lastFindOptions
+        old.wrapAround = options.wrapAround
+        return refreshSearchScope(options) || needle != lastFindNeedle || options != old
+            || findMatches.isEmpty || findMatchesAreStale
+    }
+
     /// Restarts the incremental scan. `completion` runs once the whole document
     /// has been scanned — never for an empty needle or an invalid pattern, and
     /// never for a scan that a newer one superseded.
@@ -1225,6 +1377,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         findMatches.removeAll(keepingCapacity: true)
         findMatchIndex = -1
         findLimitReached = false
+        findMatchesAreStale = false
         clearFindHighlights()
 
         guard !needle.isEmpty else {
@@ -1236,7 +1389,12 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             return
         }
 
-        findScanCursor = 0
+        if options.inSelection, activeDocument?.searchScope == nil {
+            findPanelController?.updateMatchCount("Nothing selected")
+            return
+        }
+
+        findScanCursor = searchRange(options).location
         findScanActive = true
         scanFindChunk(generation: findScanGeneration, completion: completion)
     }
@@ -1249,7 +1407,8 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     }
 
     private func findRegex(needle: String, options: FindOptions) -> NSRegularExpression? {
-        var regexOptions: NSRegularExpression.Options = []
+        // ^ và $ khớp ở từng dòng, giống EmEditor và giống Find in Files.
+        var regexOptions: NSRegularExpression.Options = [.anchorsMatchLines]
         if !options.matchCase { regexOptions.insert(.caseInsensitive) }
         return try? NSRegularExpression(pattern: needle, options: regexOptions)
     }
@@ -1266,8 +1425,8 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         guard generation == findScanGeneration, let editor = activeEditor else { return }
 
         let text = editor.string as NSString
-        let length = text.length
         let options = lastFindOptions
+        let length = NSMaxRange(searchRange(options))
         let needle = lastFindNeedle
         let deadline = Date().addingTimeInterval(Self.findScanBudget)
         var sinceCheck = 0
@@ -1371,13 +1530,14 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     private func collectAllMatches(needle: String, options: FindOptions) -> [(location: Int, length: Int)] {
         guard let editor = activeEditor, !needle.isEmpty else { return [] }
         let text = editor.string as NSString
-        let length = text.length
+        let bounds = searchRange(options)
+        let length = NSMaxRange(bounds)
         var results: [(location: Int, length: Int)] = []
 
         if options.useRegex {
             guard let regex = findRegex(needle: needle, options: options) else { return [] }
-            regex.enumerateMatches(in: editor.string,
-                                   range: NSRange(location: 0, length: length)) { match, _, _ in
+            regex.enumerateMatches(in: editor.string, options: [.withTransparentBounds, .withoutAnchoringBounds],
+                                   range: bounds) { match, _, _ in
                 guard let found = match?.range, found.length > 0 else { return }
                 if !options.wholeWord || self.isWholeWord(in: text, range: found) {
                     results.append((location: found.location, length: found.length))
@@ -1386,7 +1546,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         } else {
             var searchOptions: NSString.CompareOptions = []
             if !options.matchCase { searchOptions.insert(.caseInsensitive) }
-            var cursor = 0
+            var cursor = bounds.location
             while cursor < length {
                 let found = text.range(of: needle, options: searchOptions,
                                        range: NSRange(location: cursor, length: length - cursor))
@@ -1418,13 +1578,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     }
 
     private func advanceMatch(forward: Bool, needle: String, options: FindOptions) {
-        // Re-run find if needle or options changed
-        let needsRerun = needle != lastFindNeedle
-            || options.matchCase != lastFindOptions.matchCase
-            || options.wholeWord != lastFindOptions.wholeWord
-            || options.useRegex != lastFindOptions.useRegex
-            || findMatches.isEmpty
-        if needsRerun {
+        if needsNewScan(needle, options) {
             // Deferred until the scan finishes, so "the match after the caret"
             // is measured against the whole document, not the part scanned
             // so far.
@@ -1446,7 +1600,11 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     /// eligible (used to land on a match before Replace acts on it).
     private func stepFromCaret(forward: Bool, wrap: Bool, includingSelection: Bool = false) {
         guard let editor = activeEditor, !findMatches.isEmpty else { return }
-        let sel = editor.selectedRange()
+        var sel = editor.selectedRange()
+        if sel == activeDocument?.searchScope {
+            // Vừa chọn xong vùng tìm: bắt đầu từ đầu vùng, hoặc từ cuối vùng nếu tìm ngược.
+            sel = NSRange(location: forward ? sel.location : NSMaxRange(sel), length: 0)
+        }
 
         // `findMatches` is in document order, so a binary search finds the
         // first match whose location is at or past `pivot`.
@@ -1502,6 +1660,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         guard NSMaxRange(range) <= textLength else { return }
 
         editor.setSelectedRange(range)
+        selectedMatch = range
 
         // Scroll to center the match vertically
         let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
@@ -1515,6 +1674,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             scrollView.contentView.scroll(to: NSPoint(x: clipBounds.origin.x, y: targetY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
+        editor.scrollRangeToVisible(range)      // lo phần cuộn ngang khi tắt Word Wrap
 
         editor.showFindIndicator(for: range)
 
@@ -1653,6 +1813,13 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         clearPaintedHighlights(layoutManager: layoutManager, alsoClearing: visible, documentLength: length)
     }
 
+    /// Esc trong vùng soạn thảo, hoặc menu Search > Clear Find Highlight.
+    @objc func clearFindHighlight(_ sender: Any?) {
+        clearFindHighlights()
+        findMatches.removeAll()
+        findMatchIndex = -1
+    }
+
     // MARK: - Replace
 
     private func doReplace(needle: String, replacement: String, options: FindOptions) {
@@ -1661,12 +1828,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         // Replace acts only on a match that is selected right now. If the list
         // is stale, or the caret is elsewhere, the first press just selects the
         // next match — it must never rewrite a match the user is not looking at.
-        let stale = needle != lastFindNeedle
-            || options.matchCase != lastFindOptions.matchCase
-            || options.wholeWord != lastFindOptions.wholeWord
-            || options.useRegex != lastFindOptions.useRegex
-            || findMatches.isEmpty
-        if stale {
+        if needsNewScan(needle, options) {
             runFind(needle: needle, options: options) { [weak self] in
                 self?.stepFromCaret(forward: true, wrap: true, includingSelection: true)
             }
@@ -1695,7 +1857,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                                         options: [.withTransparentBounds, .withoutAnchoringBounds],
                                         range: range),
                m.range == range {
-                actualReplacement = regex.replacementString(for: m, in: whole, offset: 0, template: replacement)
+                actualReplacement = regex.replacementString(for: m, in: whole, offset: 0, template: replacement.expandingEscapes)
             }
         }
 
@@ -1710,6 +1872,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     private func doReplaceAll(needle: String, replacement: String, options: FindOptions) {
         guard let editor = activeEditor else { return }
+        refreshSearchScope(options)
 
         // Deliberately not the incremental list: that one is capped and may
         // still be growing, which would rewrite part of the document and then
@@ -1732,29 +1895,59 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         // have left it. This is what FileSearchService.Matcher already does.
         var expansions: [Int: String] = [:]
         if options.useRegex,
-           let rx = try? NSRegularExpression(pattern: needle,
-                                             options: options.matchCase ? [] : [.caseInsensitive]) {
+           let rx = findRegex(needle: needle, options: options) {
+            let template = replacement.expandingEscapes
             let original = editor.string
             let text = original as NSString
-            rx.enumerateMatches(in: original, range: NSRange(location: 0, length: text.length)) { match, _, _ in
+            rx.enumerateMatches(in: original, options: [.withTransparentBounds, .withoutAnchoringBounds],
+                                range: searchRange(options)) { match, _, _ in
                 guard let match = match, match.range.length > 0 else { return }
                 if options.wholeWord, !self.isWholeWord(in: text, range: match.range) { return }
                 expansions[match.range.location] = rx.replacementString(
-                    for: match, in: original, offset: 0, template: replacement)
+                    for: match, in: original, offset: 0, template: template)
             }
         }
 
+        // Sửa riêng từng chỗ thì chi phí tăng theo số chỗ khớp; gộp vào một lần biên
+        // tập thì chi phí tăng theo quãng cách từ chỗ đầu tới chỗ cuối.
+        let edits = matches.map { match in
+            (range: NSRange(location: match.location, length: match.length),
+             new: expansions[match.location] ?? replacement)
+        }
+        let batches = count < 200 ? edits.map { [$0] } : [edits]
+        let text = editor.string as NSString
+        let linesUnchanged = !edits.contains {
+            $0.new.contains("\n") || text.substring(with: $0.range).contains("\n")
+        }
+        let bookmarks = activeDocument?.bookmarks
+        let caret = editor.selectedRange().location
+        var newCaret = caret
         editor.undoManager?.beginUndoGrouping()
-
-        for match in matches.reversed() {
-            let range = NSRange(location: match.location, length: match.length)
-            let actualReplacement = expansions[match.location] ?? replacement
-
-            editor.setSelectedRange(range)
-            editor.insertText(actualReplacement, replacementRange: range)
+        for batch in batches.reversed() {
+            guard let storage = editor.textStorage,
+                  editor.shouldChangeText(inRanges: batch.map { NSValue(range: $0.range) },
+                                          replacementStrings: batch.map(\.new)) else { continue }
+            storage.beginEditing()
+            for edit in batch.reversed() {
+                storage.replaceCharacters(in: edit.range, with: edit.new)
+                if NSMaxRange(edit.range) <= caret { newCaret += (edit.new as NSString).length - edit.range.length }
+            }
+            storage.endEditing()
+            editor.didChangeText()
+        }
+        editor.undoManager?.endUndoGrouping()
+        // Một lần sửa lớn xoá bookmark trong vùng đó; số dòng không đổi thì trả lại.
+        if linesUnchanged, let bookmarks = bookmarks { activeDocument?.bookmarks = bookmarks }
+        if let scope = activeDocument?.searchScope {
+            editor.setSelectedRange(scope)          // giữ vùng chọn để thay tiếp chuỗi khác trong vùng đó
+        } else {
+            editor.setSelectedRange(NSRange(location: min(newCaret, (editor.string as NSString).length), length: 0))
+            editor.scrollRangeToVisible(editor.selectedRange())
         }
 
-        editor.undoManager?.endUndoGrouping()
+        // Lần tìm lại sau 0,3 giây sẽ ghi "No matches" đè lên thông báo kết quả.
+        findUpdateWorkItem?.cancel()
+        findUpdateWorkItem = nil
 
         findMatches.removeAll()
         findMatchIndex = -1
@@ -1762,6 +1955,14 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
         findPanelController?.updateMatchCount("Replaced \(count) matches")
     }
+
+    @objc func showReplaceInFiles(_ sender: Any?) {
+        showFindInFiles(sender)
+        findInFilesController?.setReplaceVisible(true)
+    }
+
+    @objc func nextResult(_ sender: Any?) { dirResultsView.step(1) }
+    @objc func previousResult(_ sender: Any?) { dirResultsView.step(-1) }
 
     @objc func showFindInFiles(_ sender: Any?) {
         guard let parentWindow = view.window else { return }
@@ -1798,6 +1999,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
         input.stringValue = "\(editor.currentLineNumber() + 1)"
         alert.accessoryView = input
+        alert.window.initialFirstResponder = input      // gõ số được ngay
 
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         if let lineNum = Int(input.stringValue), lineNum > 0 {
@@ -1814,14 +2016,81 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         fontManager.orderFrontFontPanel(sender)
     }
 
-    @objc func toggleWordWrap(_ sender: Any?) {
+    @objc func wrapNone(_ sender: Any?) { setWordWrap(false) }
+    @objc func wrapByWindow(_ sender: Any?) { setWordWrap(true) }
+
+    private func setWordWrap(_ wraps: Bool) {
         guard let editor = activeEditor, let doc = activeDocument else { return }
-        let newState = !editor.wordWrapEnabled
-        editor.wordWrapEnabled = newState
-        doc.wordWrap = newState
-        if let menuItem = sender as? NSMenuItem {
-            menuItem.state = newState ? .on : .off
+        editor.wordWrapEnabled = wraps
+        doc.wordWrap = wraps
+        EditorSettings.wordWrap = wraps
+    }
+
+    @objc func toggleMarks(_ sender: Any?) {
+        EditorSettings.showsMarks.toggle()
+        activeEditor?.needsDisplay = true
+    }
+
+    @objc func toggleInsertSpaces(_ sender: Any?) { EditorSettings.insertsSpaces.toggle() }
+
+    static let tabWidths = [2, 3, 4, 8]
+
+    @objc func setTabWidth(_ sender: NSMenuItem) {
+        EditorSettings.tabWidth = Self.tabWidths[sender.tag]
+        applyFont(AppTheme.monoFont)        // khoảng cách tab được tính cùng chỗ với font
+    }
+
+    @objc func setSyntax(_ sender: NSMenuItem) {
+        guard let doc = activeDocument, let storage = activeEditor?.textStorage else { return }
+        doc.language = SyntaxLanguage.menuOrder[sender.tag]
+        doc.markSyntaxDirtyAll()
+        tabs[activeIndex].syntaxHighlighter.reset(in: storage)
+        activeEditor?.needsDisplay = true
+    }
+
+    // MARK: - In
+
+    @objc func printDocument(_ sender: Any?) {
+        guard let window = view.window, let info = NSPrintInfo.shared.copy() as? NSPrintInfo,
+              let operation = printOperation(with: info) else { return }
+        operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+    }
+
+    func printOperation(with info: NSPrintInfo) -> NSPrintOperation? {
+        guard let editor = activeEditor, let doc = activeDocument else { return nil }
+        (info.leftMargin, info.rightMargin, info.topMargin, info.bottomMargin) = (40, 40, 50, 50)
+        info.isVerticallyCentered = false
+        info.dictionary()[NSPrintInfo.AttributeKey.headerAndFooter] = true
+
+        // In một bản sao, tô màu từ đầu tới cuối: trong vùng soạn thảo chỉ những dòng đã hiện
+        // ra mới có màu.
+        let copy = TabDocument()
+        copy.language = doc.language
+        let highlighter = SyntaxHighlighter()
+        highlighter.tabDocument = copy
+        let page = EditorView(frame: NSRect(x: 0, y: 0,
+                                            width: info.paperSize.width - info.leftMargin - info.rightMargin,
+                                            height: 100))
+        guard let storage = page.textStorage else { return nil }
+        page.drawsBackground = false
+        storage.delegate = highlighter
+        page.string = editor.string
+        page.applyEditorFont(AppTheme.monoFont(size: 10))
+        highlighter.highlightAll(in: storage)
+        storage.delegate = nil
+
+        // Chữ trên giấy luôn cỡ 10, dù đang phóng to trên màn hình.
+        storage.beginEditing()
+        storage.enumerateAttribute(.font, in: NSRange(location: 0, length: storage.length)) { font, range, _ in
+            guard let font = font as? NSFont else { return }
+            storage.addAttribute(.font, value: NSFontManager.shared.convert(font, toSize: 10), range: range)
         }
+        storage.endEditing()
+        page.sizeToFit()
+
+        let operation = NSPrintOperation(view: page, printInfo: info)
+        operation.jobTitle = doc.displayName
+        return operation
     }
 
     @objc func changeFont(_ sender: Any?) {
@@ -1830,17 +2099,46 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         // Store the whole font, not just its size: the highlighter and the
         // gutter both draw from AppTheme, so anything it doesn't record gets
         // painted over on the next pass.
-        AppTheme.baseFont = fontManager.convert(AppTheme.baseFont)
+        applyFont(fontManager.convert(AppTheme.baseFont))
+    }
+
+    private func applyFont(_ font: NSFont) {
+        AppTheme.baseFont = font
+        EditorSettings.font = font
 
         for tab in tabs {
             // Font and tab stops together — see EditorView.applyEditorFont.
             tab.editorView.applyEditorFont(AppTheme.monoFont)
             if let ts = tab.editorView.textStorage {
-                tab.syntaxHighlighter.highlightAll(in: ts)
+                tab.syntaxHighlighter.reset(in: ts)
             }
             // Gutter width is derived from the digit width of the same font.
             (tab.scrollView.verticalRulerView as? LineNumberRulerView)?.fontDidChange()
         }
+    }
+
+    @objc func zoomIn(_ sender: Any?) { zoom(to: AppTheme.fontSize + 1) }
+    @objc func zoomOut(_ sender: Any?) { zoom(to: AppTheme.fontSize - 1) }
+    @objc func resetFontSize(_ sender: Any?) { zoom(to: 14) }
+
+    private func zoom(to size: CGFloat) {
+        applyFont(AppTheme.monoFont(size: min(max(size, 6), 72)))
+    }
+
+    // MARK: - Chuyển tab, lưu tất cả, mở lại file vừa đóng
+
+    @objc func nextTab(_ sender: Any?) { activateTab(at: (activeIndex + 1) % tabs.count) }
+    @objc func previousTab(_ sender: Any?) { activateTab(at: (activeIndex - 1 + tabs.count) % tabs.count) }
+
+    @objc func saveAllDocuments(_ sender: Any?) {
+        for tab in tabs where tab.document.isDirty {
+            guard saveDocumentInternal(tab.document) else { return }
+        }
+    }
+
+    @objc func reopenClosedFile(_ sender: Any?) {
+        guard let url = closedFiles.popLast() else { return }
+        openOrFocusTab(url: url)
     }
 
     // MARK: - Bookmarks
@@ -1890,9 +2188,36 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             return activeDocument?.fileURL != nil
         case #selector(closeTab(_:)):
             return !tabs.isEmpty
-        case #selector(toggleWordWrap(_:)):
-            menuItem.state = (activeEditor?.wordWrapEnabled ?? true) ? .on : .off
+        case #selector(wrapNone(_:)):
+            menuItem.state = activeEditor?.wordWrapEnabled == false ? .on : .off
             return activeEditor != nil
+        case #selector(wrapByWindow(_:)):
+            menuItem.state = activeEditor?.wordWrapEnabled == true ? .on : .off
+            return activeEditor != nil
+        case #selector(toggleMarks(_:)):
+            menuItem.state = EditorSettings.showsMarks ? .on : .off
+            return true
+        case #selector(toggleInsertSpaces(_:)):
+            menuItem.state = EditorSettings.insertsSpaces ? .on : .off
+            return true
+        case #selector(setTabWidth(_:)):
+            menuItem.state = EditorSettings.tabWidth == Self.tabWidths[menuItem.tag] ? .on : .off
+            return true
+        case #selector(setSyntax(_:)):
+            menuItem.state = activeDocument?.language == SyntaxLanguage.menuOrder[menuItem.tag] ? .on : .off
+            return activeDocument != nil
+        case #selector(reopenWithEncoding(_:)):
+            menuItem.state = activeDocument?.encoding == FileService.TextEncoding.all[menuItem.tag] ? .on : .off
+            return activeDocument?.fileURL != nil
+        case #selector(saveWithEncoding(_:)):
+            let choice = FileService.TextEncoding.saveChoices[menuItem.tag]
+            menuItem.state = activeDocument?.encoding == choice.encoding && activeDocument?.hasBOM == choice.hasBOM ? .on : .off
+            return activeDocument != nil
+        case #selector(saveWithLineEnding(_:)):
+            menuItem.state = activeDocument?.lineEnding == FileService.LineEnding.all[menuItem.tag] ? .on : .off
+            return activeDocument != nil
+        case #selector(nextResult(_:)), #selector(previousResult(_:)):
+            return !dirResultsView.results.isEmpty
         case #selector(toggleBookmark(_:)), #selector(nextBookmark(_:)),
              #selector(previousBookmark(_:)), #selector(clearAllBookmarks(_:)):
             return activeEditor != nil
@@ -1933,6 +2258,7 @@ extension EditorTabViewController: NSTextViewDelegate {
 
         // The edit invalidated every offset the running scan is collecting.
         cancelFindScan()
+        findMatchesAreStale = true
 
         // Debounce find re-run: wait 300ms after last keystroke to avoid O(n) scan per char
         if let panel = findPanelController, panel.window?.isVisible == true {
@@ -1993,6 +2319,8 @@ extension EditorTabViewController {
         dirSearchGeneration += 1
         let generation = dirSearchGeneration
         let isReplacing = replacement != nil
+        dirSearchNeedle = needle
+        dirSearchOptions = FindOptions(matchCase: options.matchCase, wholeWord: options.wholeWord, useRegex: options.useRegex)
 
         dirResultsView.clearResults()
         dirResultsView.setStatus(isReplacing ? "Replacing…" : "Searching…")
@@ -2013,7 +2341,8 @@ extension EditorTabViewController {
             options: FileSearchService.Options(matchCase: options.matchCase,
                                                wholeWord: options.wholeWord,
                                                useRegex: options.useRegex,
-                                               lookInSubfolders: options.lookInSubfolders))
+                                               lookInSubfolders: options.lookInSubfolders,
+                                               includeHidden: options.includeHidden))
         request.skipPaths = dirtyOpenPaths
 
         dirSearch = FileSearchService.shared.start(
@@ -2052,6 +2381,9 @@ extension EditorTabViewController {
             }
         } else {
             status = "\(summary.matches) matches in \(summary.filesSearched) files"
+        }
+        if !summary.tooLargePaths.isEmpty {
+            status += " (\(summary.tooLargePaths.count) files skipped: over 100 MB)"
         }
         if summary.cancelled { status += " (stopped)" }
         if summary.limitReached { status += " (limit reached)" }

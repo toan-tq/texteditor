@@ -50,28 +50,18 @@ struct EditIndexTests {
 
     /// Multi-line state computed by scanning the whole document, i.e. what the
     /// old full-rebuild-per-keystroke code produced.
-    static func referenceCache(_ text: NSString, starts: [Int], language: SyntaxLanguage) -> [Bool] {
-        var cache = Array(repeating: false, count: starts.count)
-        let through = starts.count - 1
-        if language == .markdown {
-            _ = SyntaxHighlighter.rescanFences(in: text, starts: starts, cache: &cache,
-                                               from: 0, rewriteThrough: through)
-        } else if language.hasPythonTripleQuotes {
-            _ = SyntaxHighlighter.rescanTripleQuotes(in: text, starts: starts, cache: &cache,
-                                                     from: 0, rewriteThrough: through)
-        } else {
-            _ = SyntaxHighlighter.rescanBlockComments(in: text, starts: starts, cache: &cache,
-                                                      from: 0, rewriteThrough: through)
-        }
-        return cache
+    static func referenceCache(_ text: NSString, starts: [Int], language: SyntaxLanguage) -> [LineState] {
+        var states = Array(repeating: LineState(), count: starts.count)
+        _ = SyntaxHighlighter.rescan(text, language, starts: starts, states: &states, from: 0, through: starts.count - 1)
+        return states
     }
 
     static func escaped(_ s: String) -> String {
         "\"" + s.replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\t", with: "\\t") + "\""
     }
 
-    static func liveCache(_ doc: TabDocument, _ language: SyntaxLanguage) -> [Bool] {
-        language == .markdown ? doc.codeBlockLineStarts : doc.blockCommentLineStarts
+    static func liveCache(_ doc: TabDocument, _ language: SyntaxLanguage) -> [LineState] {
+        doc.lineStates
     }
 
     /// Applies an edit the way NSTextStorage + the highlighter delegate do:
@@ -82,7 +72,7 @@ struct EditIndexTests {
         ts.replaceCharacters(in: range, with: replacement)
         let edited = NSRange(location: range.location, length: (replacement as NSString).length)
         doc.updateLineStartOffsets(editedRange: edited, delta: delta, newText: ts.string as NSString)
-        highlighter.refreshMultiLineCache(in: ts, document: doc, language: doc.language)
+        highlighter.refreshLineStates(in: ts, document: doc)
     }
 
     // MARK: - Tests
@@ -193,7 +183,7 @@ struct EditIndexTests {
             let ts = NSTextStorage(string: initial)
 
             doc.rebuildLineIndex(from: initial)
-            highlighter.refreshMultiLineCache(in: ts, document: doc, language: language)
+            highlighter.refreshLineStates(in: ts, document: doc)
 
             for (index, edit) in edits.enumerated() {
                 applyEdit(ts, doc, highlighter, range: edit.0, replacement: edit.1)
@@ -243,7 +233,7 @@ struct EditIndexTests {
             let ts = NSTextStorage(string: initial)
 
             doc.rebuildLineIndex(from: initial)
-            highlighter.refreshMultiLineCache(in: ts, document: doc, language: language)
+            highlighter.refreshLineStates(in: ts, document: doc)
 
             for edit in edits {
                 let delta = (edit.1 as NSString).length - edit.0.length
@@ -252,7 +242,7 @@ struct EditIndexTests {
                                                                 length: (edit.1 as NSString).length),
                                            delta: delta, newText: ts.string as NSString)
             }
-            highlighter.refreshMultiLineCache(in: ts, document: doc, language: language)
+            highlighter.refreshLineStates(in: ts, document: doc)
 
             let text = ts.string as NSString
             expectEqual(doc.lineStartOffsets, referenceLineStarts(text),
@@ -267,7 +257,8 @@ struct EditIndexTests {
     /// This is the check that would have caught the doubled line index.
     static func testFuzzAgainstFullRebuild() {
         let fragments = ["x", "\n", "\n\n", "/*", "*/", "//", "\"", "'''", "\"\"\"", "```",
-                         "foo bar\n", "a\nb\nc\n", "", "#", "\t"]
+                         "foo bar\n", "a\nb\nc\n", "", "#", "\t",
+                         "<!--", "-->", "<script>", "</script>", "<style>", "</style>", "<p a='1'", ">", "<?php", "?>", "`"]
         var seed: UInt64 = 0x5EED
         func random(_ bound: Int) -> Int {
             // xorshift — deterministic across runs so a failure is reproducible.
@@ -275,7 +266,7 @@ struct EditIndexTests {
             return bound > 0 ? Int(seed % UInt64(bound)) : 0
         }
 
-        for language in [SyntaxLanguage.cCpp, .python, .markdown] {
+        for language in SyntaxLanguage.allCases where language != .plain {
             let doc = TabDocument()
             doc.language = language
             let highlighter = SyntaxHighlighter()
@@ -283,7 +274,7 @@ struct EditIndexTests {
             let ts = NSTextStorage(string: "alpha\nbeta\ngamma\ndelta\n")
 
             doc.rebuildLineIndex(from: ts.string)
-            highlighter.refreshMultiLineCache(in: ts, document: doc, language: language)
+            highlighter.refreshLineStates(in: ts, document: doc)
             doc.bookmarks = [0, 2]
 
             for step in 0..<1000 {
@@ -331,6 +322,7 @@ struct EditIndexTests {
         FileIOTests.all()
         FileWatchTests.all()
         RegressionTests.all()
+        ReviewFixTests.all()
 
         print("\n\(checks - failures)/\(checks) checks passed")
         if failures > 0 {

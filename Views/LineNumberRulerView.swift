@@ -9,6 +9,7 @@ class LineNumberRulerView: NSRulerView {
         super.init(scrollView: scrollView, orientation: .verticalRuler)
         self.clientView = textView
         self.ruleThickness = 40
+        clipsToBounds = true        // nếu không, vạch dọc vẽ tràn lên thanh tab
 
         NotificationCenter.default.addObserver(self, selector: #selector(needsRedraw(_:)),
                                                name: NSText.didChangeNotification, object: textView)
@@ -60,7 +61,6 @@ class LineNumberRulerView: NSRulerView {
         fillRect.fill()
 
         let text = textView.string as NSString
-        guard text.length > 0 else { return }
 
         let visibleRect = textView.visibleRect
         let glyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
@@ -154,6 +154,31 @@ class LineNumberRulerView: NSRulerView {
         path.move(to: NSPoint(x: bounds.width - 0.5, y: fillRect.minY))
         path.line(to: NSPoint(x: bounds.width - 0.5, y: fillRect.maxY))
         path.stroke()
+    }
+
+    // MARK: - Nhấp hoặc kéo trên số dòng để chọn cả dòng
+
+    private var firstClicked = NSRange()
+
+    override func mouseDown(with event: NSEvent) {
+        guard let textView = textView, let line = line(under: event) else { return }
+        window?.makeFirstResponder(textView)
+        // Shift+nhấp thì nối tiếp từ vùng đang chọn.
+        firstClicked = event.modifierFlags.contains(.shift) ? textView.selectedRange() : line
+        textView.setSelectedRange(NSUnionRange(firstClicked, line))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let textView = textView, let line = line(under: event) else { return }
+        textView.setSelectedRange(NSUnionRange(firstClicked, line))
+        textView.autoscroll(with: event)
+    }
+
+    private func line(under event: NSEvent) -> NSRange? {
+        guard let textView = textView else { return nil }
+        let y = textView.convert(event.locationInWindow, from: nil).y
+        let index = textView.characterIndexForInsertion(at: NSPoint(x: 0, y: y))
+        return (textView.string as NSString).lineRange(for: NSRange(location: index, length: 0))
     }
 
     private func lineNumber(for charIndex: Int, in text: NSString) -> Int {
