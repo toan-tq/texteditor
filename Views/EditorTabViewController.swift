@@ -190,7 +190,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     // MARK: - Tab creation
 
-    func createNewTab(fileURL: URL? = nil, onLoaded: (() -> Void)? = nil) {
+    func createNewTab(fileURL: URL? = nil, onLoaded: ((EditorView) -> Void)? = nil) {
         let doc = TabDocument()
         let (scrollView, editorView) = makeEditorScrollView()
         let highlighter = SyntaxHighlighter()
@@ -201,9 +201,9 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         editorView.statusUpdateDelegate = statusBar
 
         if let url = fileURL {
-            loadFile(into: doc, editorView: editorView, syntaxHighlighter: highlighter, url: url, completion: onLoaded)
+            loadFile(into: doc, editorView: editorView, syntaxHighlighter: highlighter, url: url, onLoaded: onLoaded)
         } else {
-            onLoaded?()
+            onLoaded?(editorView)
         }
 
         tabs.append((document: doc, scrollView: scrollView, editorView: editorView, syntaxHighlighter: highlighter))
@@ -215,8 +215,12 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     // MARK: - Tab restoration (crash recovery)
 
-    func restoreTab(content: String, originalURL: URL?) {
+    func restoreTab(_ backup: CrashRecoveryService.Backup) {
+        let content = backup.content
+        let originalURL = backup.path.map { URL(fileURLWithPath: $0) }
+        let encoding = backup.encoding.flatMap(FileService.TextEncoding.find)
         let doc = TabDocument()
+        doc.keepsEncoding = backup.keepsEncoding ?? false
         setFileURL(originalURL, on: doc)
         if let url = originalURL {
             doc.language = SyntaxLanguage.detect(fileName: url.lastPathComponent)
@@ -236,13 +240,18 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             // line-ending detection as a fresh open. Otherwise a CRLF file's
             // raw disk content wouldn't match the LF-normalized backup, and
             // we'd false-positive as dirty.
-            if let result = try? FileService.shared.readFile(at: url) {
+            if let result = try? FileService.shared.readFile(at: url, as: doc.keepsEncoding ? encoding : nil) {
                 doc.savedContent = result.content
                 doc.lineEnding = result.lineEnding
                 doc.encoding = result.encoding
                 doc.hasBOM = result.hasBOM
                 doc.diskState = result.diskState
-                doc.isDirty = (content != result.content)
+                doc.isDirty = !(content as NSString).isEqual(to: result.content)
+                if doc.isDirty, let known = backup.diskState, known != result.diskState {
+                    // Chương trình khác đã sửa file sau lúc sao lưu: phải hỏi trước khi ghi đè.
+                    doc.diskState = known
+                    doc.externalChange = .modified
+                }
             } else {
                 doc.savedContent = ""
                 doc.isDirty = true
@@ -250,6 +259,16 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         } else {
             doc.savedContent = ""
             doc.isDirty = !content.isEmpty
+            if doc.isDirty, let known = backup.diskState {
+                doc.diskState = known
+                doc.externalChange = .deleted
+            }
+        }
+        if doc.isDirty {
+            // Chữ trong tab là bản của người dùng, nên giữ cả cách ghi của nó.
+            doc.lineEnding = backup.lineEnding ?? doc.lineEnding
+            doc.encoding = encoding ?? doc.encoding
+            doc.hasBOM = backup.hasBOM ?? doc.hasBOM
         }
 
         tabs.append((document: doc, scrollView: scrollView, editorView: editorView, syntaxHighlighter: highlighter))
@@ -264,7 +283,10 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             let doc = tab.document
             guard doc.isDirty, !doc.isLoading else { return nil }
             return .init(id: doc.backupID, version: doc.version,
-                         backup: .init(order: order, path: doc.fileURL?.path, content: tab.editorView.string))
+                         backup: .init(order: order, path: doc.fileURL?.path, content: tab.editorView.string,
+                                       diskState: doc.diskState, lineEnding: doc.lineEnding,
+                                       encoding: doc.encoding.displayName, hasBOM: doc.hasBOM,
+                                       keepsEncoding: doc.keepsEncoding))
         }
     }
 
@@ -294,6 +316,9 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         if sv.superview == editorContainer { sv.removeFromSuperview() }
         tabs.remove(at: index)
         tabBar.removeTab(at: index)
+        // Giữ `activeIndex` trỏ đúng tab đang xem. Nếu chính tab đó vừa đóng thì đặt -1, để
+        // `activateTab` bỏ kết quả tìm của nó thay vì đem dùng cho tab thế chỗ.
+        if index == activeIndex { activeIndex = -1 } else if index < activeIndex { activeIndex -= 1 }
         return true
     }
 
@@ -338,7 +363,10 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         guard confirmDiscardAll() else { return }
         // All dirty tabs handled — force-close everything
         for i in stride(from: tabs.count - 1, through: 0, by: -1) {
-            if let url = tabs[i].document.fileURL { FileWatchService.shared.unwatch(url) }
+            if let url = tabs[i].document.fileURL {
+                FileWatchService.shared.unwatch(url)
+                closedFiles.append(url)
+            }
             let sv = tabs[i].scrollView
             if sv.superview == editorContainer { sv.removeFromSuperview() }
             tabs.remove(at: i)
@@ -358,40 +386,30 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         }
 
         // Multiple dirty files — ask once with Save All / Don't Save / Cancel
-        let alert = NSAlert()
-        alert.messageText = "You have \(dirtyDocs.count) unsaved documents."
-        alert.informativeText = "Do you want to save all changes before closing?"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Save All")
-        alert.addButton(withTitle: "Don't Save")
-        alert.addButton(withTitle: "Cancel")
-
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
+        let names = dirtyDocs.prefix(5).map { "• " + $0.document.displayName } + (dirtyDocs.count > 5 ? ["… and \(dirtyDocs.count - 5) more"] : [])
+        switch SaveChangesPanel.ask("Save changes to \(dirtyDocs.count) documents?",
+                                    details: names.joined(separator: "\n")
+                                        + "\n\nYour changes will be lost if you don’t save them.",
+                                    saveTitle: "Save All", on: view.window) {
+        case .save:
             for tab in dirtyDocs {
                 if !saveDocumentInternal(tab.document) { return false }
             }
             return true
-        case .alertSecondButtonReturn:
+        case .discard:
             return true
-        default:
+        case .cancel:
             return false
         }
     }
 
     private func confirmDiscard(for doc: TabDocument) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "Do you want to save changes to \"\(doc.displayName)\"?"
-        alert.informativeText = "Your changes will be lost if you don't save them."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Don't Save")
-        alert.addButton(withTitle: "Cancel")
-
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return saveDocumentInternal(doc)
-        case .alertSecondButtonReturn: return true
-        default: return false
+        switch SaveChangesPanel.ask("Save changes to “\(doc.displayName)”?",
+                                    details: "Your changes will be lost if you don’t save them.",
+                                    saveTitle: "Save", on: view.window) {
+        case .save: return saveDocumentInternal(doc)
+        case .discard: return true
+        case .cancel: return false
         }
     }
 
@@ -441,12 +459,18 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     // MARK: - Open or focus existing tab
 
-    func openOrFocusTab(url: URL, onLoaded: (() -> Void)? = nil) {
+    /// `onLoaded` nhận ô soạn thảo của file vừa mở. Lúc đó người dùng có thể đã sang tab khác, nên
+    /// đừng dùng `activeEditor` trong hàm này.
+    func openOrFocusTab(url: URL, onLoaded: ((EditorView) -> Void)? = nil) {
         let key = FileSearchService.canonicalPath(url)
         for (i, tab) in tabs.enumerated() {
             if let open = tab.document.fileURL, FileSearchService.canonicalPath(open) == key {
                 activateTab(at: i)
-                onLoaded?()
+                if !tab.document.isLoading {
+                    onLoaded?(tab.editorView)
+                } else if let onLoaded = onLoaded {
+                    tab.document.onLoaded = { onLoaded(tab.editorView) }        // còn đang đọc: yêu cầu mới nhất thắng
+                }
                 return
             }
         }
@@ -455,7 +479,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         if let doc = activeDocument, doc.fileURL == nil, !doc.isDirty,
            activeEditor?.string.isEmpty == true {
             loadFile(into: tabs[activeIndex].document, editorView: tabs[activeIndex].editorView,
-                     syntaxHighlighter: tabs[activeIndex].syntaxHighlighter, url: url, completion: onLoaded)
+                     syntaxHighlighter: tabs[activeIndex].syntaxHighlighter, url: url, onLoaded: onLoaded)
             updateAllTabTitles()
             windowController?.updateTitle()
             return
@@ -466,11 +490,12 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     // MARK: - File loading
 
-    private func loadFile(into doc: TabDocument, editorView: EditorView, syntaxHighlighter: SyntaxHighlighter, url: URL, completion: (() -> Void)? = nil) {
+    private func loadFile(into doc: TabDocument, editorView: EditorView, syntaxHighlighter: SyntaxHighlighter, url: URL, onLoaded: ((EditorView) -> Void)? = nil) {
         setFileURL(url, on: doc)
         doc.language = SyntaxLanguage.detect(fileName: url.lastPathComponent)
         // Chưa có nội dung thì chưa cho gõ và chưa cho lưu.
         doc.isLoading = true
+        doc.onLoaded = { onLoaded?(editorView) }
         editorView.isEditable = false
 
         // Read file off main thread to avoid blocking UI on large files
@@ -510,16 +535,19 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                     NSDocumentController.shared.noteNewRecentDocumentURL(url)
                     PersistenceService.shared.addRecentFile(url.path)
                     self?.updateChangeBanner()
-                    completion?()
+                    let onLoaded = doc.onLoaded
+                    doc.onLoaded = nil
+                    onLoaded?()
                 }
             } catch {
                 DispatchQueue.main.async {
                     doc.isLoading = false
+                    doc.onLoaded = nil
                     editorView.isEditable = true
                     self?.releaseTab(of: doc)
                     let alert = NSAlert(error: error)
                     alert.messageText = "Failed to open file"
-                    alert.runModal()
+                    alert.runSheet(on: self?.view.window)
                 }
             }
         }
@@ -551,12 +579,14 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
     private func saveDocumentAsInternal(_ doc: TabDocument) -> Bool {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = doc.displayName
+        panel.isExtensionHidden = false
+        panel.showsTagField = false
+        panel.nameFieldStringValue = doc.fileURL == nil ? doc.displayName + ".txt" : doc.displayName
         if let url = doc.fileURL {
             panel.directoryURL = url.deletingLastPathComponent()
         }
 
-        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        guard panel.runSheet(on: view.window) == .OK, let url = panel.url else { return false }
         return writeFile(doc: doc, to: url)
     }
 
@@ -580,7 +610,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                 + "Save it as UTF-8 instead?"
             alert.addButton(withTitle: "Save as UTF-8")
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+            guard alert.runSheet(on: view.window) == .alertFirstButtonReturn else { return false }
             doc.encoding = .utf8
             doc.hasBOM = false
         }
@@ -619,7 +649,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         } catch {
             let alert = NSAlert(error: error)
             alert.messageText = "Failed to save file"
-            alert.runModal()
+            alert.runSheet(on: view.window)
             return false
         }
     }
@@ -645,7 +675,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             + "Saving replaces those changes with the version in this tab."
         alert.addButton(withTitle: "Save Anyway")
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        return alert.runSheet(on: view.window) == .alertFirstButtonReturn
     }
 
     // MARK: - External change detection
@@ -831,8 +861,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             }
             DispatchQueue.main.async {
                 if encoding != nil, case .failure(let error) = read {
-                    let alert = NSAlert(error: error)
-                    alert.runModal()
+                    NSAlert(error: error).runSheet(on: self?.view.window)
                 }
                 guard let self = self, let result = try? read.get() else { return }
                 // Tabs can be closed or reordered while the read is in flight.
@@ -841,7 +870,8 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
                 // Người dùng có thể đã gõ trong lúc file đang được đọc.
                 if doc.isDirty && !discardingEdits {
-                    doc.externalChange = .modified
+                    // Một lượt nạp khác có thể vừa đưa đúng bản này vào tab, khi đó không có gì để báo.
+                    if result.diskState != doc.diskState { doc.externalChange = .modified }
                     self.updateChangeBanner()
                     return
                 }
@@ -1018,9 +1048,9 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
 
     // DirSearchResultsDelegate
     func dirSearchResults(_ view: DirSearchResultsView, didSelectResult result: DirSearchResult) {
-        openOrFocusTab(url: result.fileURL) { [weak self] in
-            guard let self = self else { return }
-            self.activeEditor?.scrollToLine(result.lineNumber)
+        openOrFocusTab(url: result.fileURL) { [weak self] editor in
+            editor.scrollToLine(result.lineNumber)
+            guard let self = self, editor === self.activeEditor else { return }
             // Chọn luôn chỗ khớp đầu tiên của dòng; Cmd+G đi tiếp với cùng từ khoá.
             self.runFind(needle: self.dirSearchNeedle, options: self.dirSearchOptions) { [weak self] in
                 self?.stepFromCaret(forward: true, wrap: false, includingSelection: true)
@@ -1124,7 +1154,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        guard panel.runModal() == .OK else { return }
+        guard panel.runSheet(on: view.window) == .OK else { return }
         for url in panel.urls {
             if FileService.isBinaryFile(url) {
                 // The user picked this file on purpose; ignoring it silently
@@ -1134,7 +1164,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
                 alert.informativeText = "Opening it as text may show garbage. Open it anyway?"
                 alert.addButton(withTitle: "Open Anyway")
                 alert.addButton(withTitle: "Cancel")
-                guard alert.runModal() == .alertFirstButtonReturn else { continue }
+                guard alert.runSheet(on: view.window) == .alertFirstButtonReturn else { continue }
             }
             openOrFocusTab(url: url)
         }
@@ -1174,7 +1204,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
             alert.informativeText = "Your unsaved changes will be lost."
             alert.addButton(withTitle: "Revert")
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard alert.runSheet(on: view.window) == .alertFirstButtonReturn else { return }
         }
 
         reloadFromDisk(index: activeIndex, announce: true, discardingEdits: true, encoding: encoding)
@@ -1255,7 +1285,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         if let existing = findPanelController, let win = existing.window, win.isVisible {
             existing.resetForNewSearch()
             existing.setReplaceVisible(withReplace)
-            if let sel = activeEditor?.selectedText(), !sel.contains("\n") {
+            if let sel = activeEditor?.selectedText(), !sel.hasNewline {
                 existing.prefillWithSelection(sel)
             }
             existing.window?.makeKeyAndOrderFront(nil)
@@ -1269,7 +1299,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         panel.setReplaceVisible(withReplace)
         findPanelController = panel
 
-        if let sel = activeEditor?.selectedText(), !sel.contains("\n") {
+        if let sel = activeEditor?.selectedText(), !sel.hasNewline {
             panel.prefillWithSelection(sel)
         }
 
@@ -1917,7 +1947,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         let batches = count < 200 ? edits.map { [$0] } : [edits]
         let text = editor.string as NSString
         let linesUnchanged = !edits.contains {
-            $0.new.contains("\n") || text.substring(with: $0.range).contains("\n")
+            $0.new.hasNewline || text.substring(with: $0.range).hasNewline
         }
         let bookmarks = activeDocument?.bookmarks
         let caret = editor.selectedRange().location
@@ -2001,7 +2031,7 @@ class EditorTabViewController: NSViewController, TabBarViewDelegate, DirSearchRe
         alert.accessoryView = input
         alert.window.initialFirstResponder = input      // gõ số được ngay
 
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard alert.runSheet(on: view.window) == .alertFirstButtonReturn else { return }
         if let lineNum = Int(input.stringValue), lineNum > 0 {
             editor.scrollToLine(lineNum)
         }
@@ -2286,9 +2316,7 @@ extension EditorTabViewController {
 
     func findInFiles(_ controller: FindInFilesController,
                      didSelectResult result: DirSearchResult) {
-        openOrFocusTab(url: result.fileURL) { [weak self] in
-            self?.activeEditor?.scrollToLine(result.lineNumber)
-        }
+        openOrFocusTab(url: result.fileURL) { $0.scrollToLine(result.lineNumber) }
     }
 
     func findInFiles(_ controller: FindInFilesController,
@@ -2304,7 +2332,7 @@ extension EditorTabViewController {
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Replace All")
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard alert.runSheet(on: controller.window) == .alertFirstButtonReturn else { return }
         }
 
         // Files open with unsaved edits must not be rewritten under the user;
@@ -2385,6 +2413,9 @@ extension EditorTabViewController {
         if !summary.tooLargePaths.isEmpty {
             status += " (\(summary.tooLargePaths.count) files skipped: over 100 MB)"
         }
+        if !summary.failedPaths.isEmpty {
+            status += " (\(summary.failedPaths.count) files could not be written)"
+        }
         if summary.cancelled { status += " (stopped)" }
         if summary.limitReached { status += " (limit reached)" }
         return status
@@ -2392,14 +2423,12 @@ extension EditorTabViewController {
 
     /// Reloads open, clean tabs whose files were rewritten on disk by a replace.
     /// Paths are compared symlink-resolved on both sides.
-    private func reloadTabs(matching paths: Set<String>) {
+    ///
+    /// Người dùng có thể đã gõ vào một tab trong lúc Replace All đang chạy. Tab đó phải được hỏi
+    /// như mọi lần file đổi trên đĩa, không được nạp đè.
+    func reloadTabs(matching paths: Set<String>) {
         guard !paths.isEmpty else { return }
-        for tab in tabs {
-            guard let url = tab.document.fileURL,
-                  paths.contains(FileSearchService.canonicalPath(url)) else { continue }
-            loadFile(into: tab.document, editorView: tab.editorView,
-                     syntaxHighlighter: tab.syntaxHighlighter, url: url)
-        }
+        checkForExternalChanges(paths: paths)
     }
 
 }

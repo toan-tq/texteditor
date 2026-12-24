@@ -19,6 +19,7 @@
 		AA000009 /* LineNumberRulerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100009 /* LineNumberRulerView.swift */; };
 		AA000010 /* StatusBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100010 /* StatusBarView.swift */; };
 		AAF00005 /* EditorDecorations.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10005 /* EditorDecorations.swift */; };
+		AAF00090 /* Dialogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10090 /* Dialogs.swift */; };
 		AAF00004 /* ColumnTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAF10004 /* ColumnTextView.swift */; };
 		AA000011 /* FindPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100011 /* FindPanelController.swift */; };
 		AA000012 /* FindInFilesController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA100012 /* FindInFilesController.swift */; };
@@ -54,6 +55,7 @@
 		AA100009 /* LineNumberRulerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LineNumberRulerView.swift; sourceTree = "<group>"; };
 		AA100010 /* StatusBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarView.swift; sourceTree = "<group>"; };
 		AAF10005 /* EditorDecorations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorDecorations.swift; sourceTree = "<group>"; };
+		AAF10090 /* Dialogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dialogs.swift; sourceTree = "<group>"; };
 		AAF10004 /* ColumnTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColumnTextView.swift; sourceTree = "<group>"; };
 		AA100011 /* FindPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindPanelController.swift; sourceTree = "<group>"; };
 		AA100012 /* FindInFilesController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindInFilesController.swift; sourceTree = "<group>"; };
@@ -142,6 +144,7 @@
 				AA100009 /* LineNumberRulerView.swift */,
 				AA100010 /* StatusBarView.swift */,
 				AAF10005 /* EditorDecorations.swift */,
+				AAF10090 /* Dialogs.swift */,
 				AAF10004 /* ColumnTextView.swift */,
 				AA100036 /* FileChangeBanner.swift */,
 				AA100011 /* FindPanelController.swift */,
@@ -281,6 +284,7 @@
 				AA000009 /* LineNumberRulerView.swift in Sources */,
 				AA000010 /* StatusBarView.swift in Sources */,
 				AAF00005 /* EditorDecorations.swift in Sources */,
+				AAF00090 /* Dialogs.swift in Sources */,
 				AAF00004 /* ColumnTextView.swift in Sources */,
 				AA000011 /* FindPanelController.swift in Sources */,
 				AA000012 /* FindInFilesController.swift in Sources */,

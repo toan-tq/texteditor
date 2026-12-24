@@ -370,7 +370,7 @@ class FindInFilesController: NSWindowController, NSComboBoxDelegate {
         }
 
         // Pre-fill find text from selection
-        if let sel = selectedText, !sel.isEmpty, !sel.contains("\n") {
+        if let sel = selectedText, !sel.isEmpty, !sel.hasNewline {
             findField.stringValue = sel
             findField.selectText(nil)
         }

@@ -9,7 +9,8 @@ class PersistenceService {
 
     // MARK: - Paths
 
-    private let configDir: URL = {
+    /// Test trỏ sang thư mục tạm để không ghi vào danh sách thật của người dùng.
+    var configDir: URL = {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home.appendingPathComponent(".visualgit")
     }()

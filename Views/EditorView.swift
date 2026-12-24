@@ -118,7 +118,7 @@ class EditorView: ColumnTextView {
     // MARK: - Phím Tab, Home, End, Esc
 
     override func insertTab(_ sender: Any?) {
-        if (string as NSString).substring(with: selectedRange()).contains("\n") {
+        if (string as NSString).substring(with: selectedRange()).hasNewline {
             indentLines(sender)
         } else if EditorSettings.insertsSpaces, columnRanges == nil {
             // Thêm vừa đủ dấu cách để tới nấc thụt lề kế tiếp.
@@ -148,10 +148,10 @@ class EditorView: ColumnTextView {
         let flags = event.modifierFlags.intersection([.command, .option, .control])
         let extend = event.modifierFlags.contains(.shift)
         switch (event.keyCode, flags) {
-        case (KeyCode.home, []): moveToStartOfText(extend: extend)
-        case (KeyCode.end, []): extend ? moveToEndOfLineAndModifySelection(nil) : moveToEndOfLine(nil)
-        case (KeyCode.home, .command): extend ? moveToBeginningOfDocumentAndModifySelection(nil) : moveToBeginningOfDocument(nil)
-        case (KeyCode.end, .command): extend ? moveToEndOfDocumentAndModifySelection(nil) : moveToEndOfDocument(nil)
+        case (KeyCode.home, []): extend ? extendSelection(forward: false, moveToStartOfText) : moveToStartOfText()
+        case (KeyCode.end, []): extend ? extendSelection(forward: true) { moveToEndOfLine(nil) } : moveToEndOfLine(nil)
+        case (KeyCode.home, .command): extend ? extendSelection(forward: false) { moveToBeginningOfDocument(nil) } : moveToBeginningOfDocument(nil)
+        case (KeyCode.end, .command): extend ? extendSelection(forward: true) { moveToEndOfDocument(nil) } : moveToEndOfDocument(nil)
         default: super.keyDown(with: event)
         }
     }
@@ -159,18 +159,51 @@ class EditorView: ColumnTextView {
     /// Lệnh "Home or Start of Text" của EmEditor: về chữ đầu tiên của dòng; đang ở đó
     /// rồi thì về đầu dòng. "Dòng" là dòng trên màn hình, nên đúng cả với dòng dài đang
     /// bị Word Wrap ngắt ra.
-    private func moveToStartOfText(extend: Bool) {
+    private func moveToStartOfText() {
         let text = string as NSString
         let before = selectedRange()
         moveToBeginningOfLine(nil)
         let lineStart = selectedRange().location
         var firstText = lineStart
         while firstText < text.length, text.character(at: firstText) == 0x20 || text.character(at: firstText) == 0x09 { firstText += 1 }
-        let target = before.location == firstText ? lineStart : firstText
-        let anchor = extend ? NSMaxRange(before) : target
+        let target = NSRange(location: before.location == firstText ? lineStart : firstText, length: 0)
         // `.downstream`: chỗ ngắt dòng vừa là cuối dòng trên vừa là đầu dòng dưới; ta cần dòng dưới.
-        setSelectedRange(NSRange(location: min(target, anchor), length: abs(anchor - target)),
-                         affinity: .downstream, stillSelecting: false)
+        setSelectedRange(target, affinity: .downstream, stillSelecting: false)
+        scrollRangeToVisible(target)
+    }
+
+    /// Giữ Shift: đầu neo của vùng chọn đứng yên, đầu kia đi theo `move`. Các hàm
+    /// `…AndModifySelection` của macOS thì chỉ nới thêm: chọn 2–4 rồi Shift+Home ra 0–4, trong khi
+    /// EmEditor ra 0–2.
+    private func extendSelection(forward: Bool, _ move: () -> Void) {
+        let before = selectedRange()
+        var anchor = before.location
+        if before.length > 0 {
+            // NSTextView không cho hỏi đầu nào là neo, nên thử dịch một ký tự xem đầu nào chạy.
+            // Phải thử theo hướng của phím: vùng chọn chưa có neo (nhấp đúp, kết quả Find) sẽ nới ra
+            // theo hướng đó, nhờ vậy từ đang chọn không bị bỏ mất.
+            forward ? moveRightAndModifySelection(nil) : moveLeftAndModifySelection(nil)
+            let leftEndMoves = forward ? selectedRange().location != before.location
+                                       : NSMaxRange(selectedRange()) == NSMaxRange(before)
+            anchor = leftEndMoves ? NSMaxRange(before) : before.location
+            setSelectedRange(NSRange(location: leftEndMoves ? before.location : NSMaxRange(before), length: 0))
+        }
+        move()
+        let target = selectedRange().location
+        guard target != anchor else { return setSelectedRange(NSRange(location: anchor, length: 0)) }
+
+        // Chừa lại một ký tự rồi để NSTextView tự đi nốt, nhờ vậy nó biết đầu nào đang chạy và
+        // Shift+mũi tên sau đó tiếp tục đúng chiều.
+        let text = string as NSString
+        if target > anchor {
+            let last = text.rangeOfComposedCharacterSequence(at: target - 1).location
+            setSelectedRange(NSRange(location: anchor, length: max(0, last - anchor)))
+            moveRightAndModifySelection(nil)
+        } else {
+            let next = NSMaxRange(text.rangeOfComposedCharacterSequence(at: target))
+            setSelectedRange(NSRange(location: min(next, anchor), length: max(0, anchor - next)))
+            moveLeftAndModifySelection(nil)
+        }
         scrollRangeToVisible(NSRange(location: target, length: 0))
     }
 

@@ -1,8 +1,13 @@
 import Foundation
 
 extension String {
+    /// Có ký tự xuống dòng hay không. Đừng dùng `contains("\n")`: Swift coi "\r\n" là MỘT ký tự
+    /// nên "a\r\nb".contains("\n") là false.
+    var hasNewline: Bool { utf8.contains(0x0A) }
+
     /// Đổi chuỗi thay thế viết theo kiểu EmEditor sang kiểu NSRegularExpression:
     /// `\n`, `\t` thành ký tự thật, `\1` thành `$1`. Các dãy khác (`\\`, `\$`) giữ nguyên.
+    /// `\r\n` và `\r` cũng là một lần xuống dòng, vì buffer chỉ dùng LF.
     var expandingEscapes: String {
         var output = ""
         var rest = makeIterator()
@@ -10,12 +15,13 @@ extension String {
             guard c == "\\", let next = rest.next() else { output.append(c); continue }
             switch next {
             case "n": output.append("\n")
+            case "r": output.append("\r")
             case "t": output.append("\t")
             case "0"..."9": output.append("$"); output.append(next)
             default: output.append(c); output.append(next)
             }
         }
-        return output
+        return output.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 }
 

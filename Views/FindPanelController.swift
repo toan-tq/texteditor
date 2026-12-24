@@ -327,7 +327,7 @@ class FindPanelController: NSWindowController, NSComboBoxDelegate, NSWindowDeleg
     }
 
     func prefillWithSelection(_ text: String) {
-        if !text.isEmpty && !text.contains("\n") {
+        if !text.isEmpty && !text.hasNewline {
             findField.stringValue = text
             findField.selectText(nil)
         }

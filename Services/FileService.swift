@@ -11,7 +11,7 @@ class FileService {
     /// Source line-ending style. The editor stores text internally with LF
     /// only; on save we restore the original style so we don't mix endings
     /// in a file that came from Windows.
-    enum LineEnding {
+    enum LineEnding: String, Codable {
         case lf      // \n   — Unix, macOS
         case crlf    // \r\n — Windows
         case cr      // \r   — classic Mac (rare)
@@ -110,6 +110,11 @@ class FileService {
             return TextEncoding(displayName: name, stringEncoding: String.Encoding(rawValue: raw))
         }
 
+        /// Tìm lại bảng mã theo `displayName`, dùng khi đọc bản sao lưu.
+        static func find(_ displayName: String) -> TextEncoding? {
+            (all + [.utf32LE, .utf32BE]).first { $0.displayName == displayName }
+        }
+
         /// Các lựa chọn khi lưu. UTF-8 có BOM là một mục riêng vì Excel trên Windows cần nó.
         static let saveChoices: [(name: String, encoding: TextEncoding, hasBOM: Bool)] =
             [("UTF-8", .utf8, false), ("UTF-8 with BOM", .utf8, true)]
@@ -206,7 +211,7 @@ class FileService {
     /// What a file looked like on disk the last time we read or wrote it.
     /// Compared again just before an overwrite so another program's edits
     /// aren't discarded without the user hearing about it.
-    struct DiskState: Equatable {
+    struct DiskState: Equatable, Codable {
         let modificationDate: Date
         let size: Int64
         let inode: UInt64
@@ -331,7 +336,7 @@ class FileService {
         // Windows-1258 không có chữ "ế", phải viết "ê" rồi tới dấu sắc. macOS không tự tách.
         var separated = ""
         var known: [Unicode.Scalar: String] = [:]       // mỗi chữ chỉ phải tách một lần
-        for letter in text.unicodeScalars {
+        for letter in text.precomposedStringWithCanonicalMapping.unicodeScalars {     // chữ chép từ tên file macOS là NFD
             if letter.isASCII { separated.unicodeScalars.append(letter); continue }
             let parts = known[letter] ?? separatingTone(letter)
             known[letter] = parts

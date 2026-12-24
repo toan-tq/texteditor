@@ -14,6 +14,12 @@ final class CrashRecoveryService {
         var order: Int         // thứ tự tab
         var path: String?      // nil = tab chưa đặt tên
         var content: String
+        // Các mục dưới đây không có trong bản sao lưu của phiên bản cũ.
+        var diskState: FileService.DiskState?       // file trông thế nào khi tab đọc hoặc ghi nó lần cuối
+        var lineEnding: FileService.LineEnding?
+        var encoding: String?                       // TextEncoding.displayName
+        var hasBOM: Bool?
+        var keepsEncoding: Bool?
     }
 
     struct TabSnapshot {

@@ -22,6 +22,9 @@ class TabDocument {
     /// không được gõ và không được lưu.
     var isLoading: Bool = false
 
+    /// Việc phải làm ngay khi đọc xong file, ví dụ nhảy tới một dòng.
+    var onLoaded: (() -> Void)?
+
     /// Tên file backup của tab này.
     let backupID = UUID()
 

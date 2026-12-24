@@ -323,6 +323,7 @@ struct EditIndexTests {
         FileWatchTests.all()
         RegressionTests.all()
         ReviewFixTests.all()
+        EditorWindowTests.all()
 
         print("\n\(checks - failures)/\(checks) checks passed")
         if failures > 0 {

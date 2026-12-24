@@ -68,6 +68,8 @@ final class FileSearchService {
         var skippedPaths: [String] = []
         /// File bị bỏ qua vì lớn hơn `maxFileSize`.
         var tooLargePaths: [String] = []
+        /// File có chỗ khớp nhưng không ghi được, ví dụ bảng mã của nó không chứa được chữ mới.
+        var failedPaths: [String] = []
         var cancelled = false
         var limitReached = false
         /// Set when the run never got started (bad folder, bad regex).
@@ -337,6 +339,7 @@ final class FileSearchService {
                 shared.noteModified(path)
             } catch {
                 // Disk is unchanged, so don't report the matches as replaced.
+                shared.noteFailed(path)
                 matches = 0
                 results.removeAll()
             }
@@ -597,6 +600,12 @@ final class FileSearchService {
                     offset += 1
                 }
                 if offset == needleLength {
+                    // Cạnh chỗ khớp là ký tự ngoài ASCII: có thể là chữ (đ) hoặc dấu câu (“ ” –).
+                    // Từng byte không cho biết điều đó, nên cả dòng này phải xét theo ký tự.
+                    if wholeWord, index > 0 && line[index - 1] >= 0x80
+                        || index + needleLength < lineLength && line[index + needleLength] >= 0x80 {
+                        return countInString(FileSearchService.decode(line))
+                    }
                     if !wholeWord || isWholeWord(line, index, index + needleLength) { count += 1 }
                     index += needleLength
                 } else {
@@ -677,8 +686,8 @@ final class FileSearchService {
             return byte + 32
         }
 
-        /// Byte-level word-boundary test. Everything above ASCII counts as a
-        /// word byte, matching how `NSString.isWholeWord` treats letters.
+        /// Byte-level word-boundary test. Bytes above ASCII never get here: `countBytes`
+        /// hands those lines to `countInString`.
         @inline(__always)
         private func isWholeWord(_ line: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> Bool {
             if start > 0 && isWordByte(line[start - 1]) { return false }
@@ -690,7 +699,7 @@ final class FileSearchService {
         private func isWordByte(_ byte: UInt8) -> Bool {
             switch byte {
             case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x5F: return true
-            default: return byte >= 0x80
+            default: return false
             }
         }
     }
@@ -777,6 +786,7 @@ final class FileSearchService {
         private var modified: [String] = []
         private var skipped: [String] = []
         private var tooLarge: [String] = []
+        private var failed: [String] = []
 
         var matchTotal: Int {
             lock.lock(); defer { lock.unlock() }
@@ -801,6 +811,10 @@ final class FileSearchService {
 
         func noteTooLarge(_ path: String) {
             lock.lock(); tooLarge.append(path); lock.unlock()
+        }
+
+        func noteFailed(_ path: String) {
+            lock.lock(); failed.append(path); lock.unlock()
         }
 
         func commitFile(results: [DirSearchResult], matches count: Int, rowCap: Int) {
@@ -829,7 +843,7 @@ final class FileSearchService {
         func summary(cancelled: Bool, limitReached: Bool) -> Summary {
             lock.lock(); defer { lock.unlock() }
             return Summary(matches: matches, filesSearched: filesSearched,
-                           modifiedPaths: modified, skippedPaths: skipped, tooLargePaths: tooLarge,
+                           modifiedPaths: modified, skippedPaths: skipped, tooLargePaths: tooLarge, failedPaths: failed,
                            cancelled: cancelled, limitReached: limitReached)
         }
     }

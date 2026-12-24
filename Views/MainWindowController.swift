@@ -75,8 +75,7 @@ class MainWindowController: NSWindowController {
         let service = CrashRecoveryService.shared
         let old = service.leftovers()
         for backup in old.backups {
-            editorTabVC.restoreTab(content: backup.content,
-                                   originalURL: backup.path.map { URL(fileURLWithPath: $0) })
+            editorTabVC.restoreTab(backup)
         }
         // Ghi lại vào thư mục của lần chạy này TRƯỚC, rồi mới xoá bản cũ.
         if service.write(editorTabVC.dirtySnapshots(), wait: true) { service.discard(old.files) }

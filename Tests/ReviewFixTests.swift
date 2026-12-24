@@ -19,6 +19,8 @@ enum ReviewFixTests {
     /// Mục 9: chuỗi thay thế viết kiểu EmEditor.
     static func testReplacementEscapes() {
         EditIndexTests.expect("a\\nb\\t\\2$1".expandingEscapes == "a\nb\t$2$1", "\\n, \\t, \\2 được đổi, $1 giữ nguyên")
+        EditIndexTests.expect("a\\r\\nb\\rc".expandingEscapes == "a\nb\nc", "\\r\\n và \\r là một lần xuống dòng")
+        EditIndexTests.expect("a\r\nb".hasNewline && !"ab".hasNewline, "thấy xuống dòng cả khi là CRLF")
         EditIndexTests.expect("\\\\n \\$5".expandingEscapes == "\\\\n \\$5", "\\\\ và \\$ giữ nguyên")
     }
 
