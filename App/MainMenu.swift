@@ -43,7 +43,7 @@ class MainMenu {
         appMenuItem.submenu = appMenu
 
         appMenu.addItem(withTitle: "About TextEditor",
-                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+                         action: #selector(AppDelegate.showAbout(_:)),
                          keyEquivalent: "")
 
         appMenu.addItem(.separator())

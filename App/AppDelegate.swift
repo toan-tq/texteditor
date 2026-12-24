@@ -34,6 +34,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         wc.startCrashRecovery()
     }
 
+    /// Hộp About của macOS, thêm ngày build. File `BuildDate.txt` do bước "Write Build Date" trong
+    /// Xcode ghi vào app ở mỗi lần build.
+    @objc func showAbout(_ sender: Any?) {
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [:]
+        if let url = Bundle.main.url(forResource: "BuildDate", withExtension: "txt"),
+           let date = try? String(contentsOf: url, encoding: .utf8) {
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            options[.credits] = NSAttributedString(
+                string: "Built " + date.trimmingCharacters(in: .whitespacesAndNewlines),
+                attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                             .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style])
+        }
+        NSApp.orderFrontStandardAboutPanel(options: options)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
